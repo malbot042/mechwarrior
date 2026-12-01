@@ -74,8 +74,8 @@ const state = {
   shake: 0, flash: 0, staticN: 0,
   msgs: [],
   zoom: 260,          // altura fija de la cámara táctica (apertura máxima)
-  input: 'keys',      // keys | mouse (último dispositivo usado para apuntar)
-  track: true,        // seguimiento automático del blanco (por defecto)
+  input: 'mouse',     // keys | mouse (último dispositivo usado para apuntar)
+  track: false,       // seguimiento automático del blanco (R); por defecto apunta el ratón
   aimDist: 120,
   menuSel: 0,
   training: false, trainArmed: false, showLessons: true, lessons: null, respawns: [],
@@ -239,7 +239,7 @@ function startGame(mode) {
   state.battle = null;
   if (state.training) startTraining();
   else startBattle();
-  state.track = true; state.aimDist = 120; state.fireState = 'NOTARGET';
+  state.track = false; state.input = 'mouse'; state.aimDist = 120; state.fireState = 'NOTARGET';
 }
 
 function applyMode() {
@@ -473,7 +473,7 @@ function fireGroup(e, group, aimPoint, target) {
   const dist = Math.hypot(aimPoint.x - e.pos.x, aimPoint.z - e.pos.z);
   for (const w of e.weapons) {
     if (w.group !== group || w.cd > 0 || e.armor[w.sec] <= 0) continue;
-    if (e.isPlayer && dist > w.def.range) continue;     // fuera de alcance: no se gasta calor
+    if (e.isPlayer && target && dist > w.def.range) continue;     // blanco fuera de alcance: no se gasta calor
     fireWeapon(e, w, aimPoint, target);
     fired = true;
   }
@@ -692,7 +692,7 @@ function cycleTarget(dir = 1) {
   const i = list.indexOf(state.target);
   state.target = list[i < 0 ? 0 : (i + dir + list.length) % list.length];
   lesson('target');
-  state.input = 'keys';
+  state.track = true;          // fijar un blanco activa el seguimiento; mover el ratón lo suelta
   sfx.beep(0.7, 1320);
 }
 const FIRE_ARC = 0.12;          // error máximo del torso (rad) para poder disparar
@@ -706,39 +706,42 @@ function turnTorsoTo(p, worldYaw, rate, dt) {
 
 function updatePlayer(dt) {
   const p = player;
-  if (p.shutdown <= 0) {
-    if (keys.KeyW) p.throttle = Math.min(1, p.throttle + dt * 0.9);
-    if (keys.KeyS) p.throttle = Math.max(-0.4, p.throttle - dt * 0.9);
-    if (keys.KeyX) p.throttle = 0;
-    const turn = (keys.KeyA ? 1 : 0) - (keys.KeyD ? 1 : 0);
-    p.heading += turn * p.turnRate * dt * (1 - 0.35 * Math.abs(p.speed) / p.baseSpeed);
-  }
-  if (Math.abs(p.throttle) < 0.04 && !keys.KeyW && !keys.KeyS) p.throttle = 0;
+  const powered = p.shutdown <= 0;
+  // movimiento de shooter cenital: WASD en los ejes de la pantalla (W = arriba);
+  // las piernas giran solas hacia la dirección pedida
+  const mx = (keys.KeyD ? 1 : 0) - (keys.KeyA ? 1 : 0);
+  const mz = (keys.KeyS ? 1 : 0) - (keys.KeyW ? 1 : 0);
+  const moving = powered && (mx || mz);
+  if (moving) {
+    const want = Math.atan2(-mx, -mz);
+    const err = wrap(want - p.heading);
+    const rate = p.turnRate * 1.8;
+    p.heading = wrap(p.heading + clamp(err, -rate * dt, rate * dt));
+    // muy desviado: gira casi en el sitio antes de avanzar
+    p.throttle = Math.abs(err) < 1.3 ? Math.max(0.25, Math.cos(err)) : 0.1;
+  } else p.throttle = 0;
   p.jetting = !!(keys.ShiftLeft || keys.ShiftRight);
 
-  const ax = (keys.ArrowLeft ? 1 : 0) - (keys.ArrowRight ? 1 : 0);
-  const ay = (keys.ArrowUp ? 1 : 0) - (keys.ArrowDown ? 1 : 0);
-  const powered = p.shutdown <= 0;
   if (state.target && !isVisible(state.target)) {
     if (state.target.alive) msg('BLANCO PERDIDO — SIN LÍNEA DE VISIÓN', C.warn, 1.5);
     state.target = null;
   }
 
+  // apuntado: el ratón (o las flechas) mandan; R activa el seguimiento automático
   let aim = null, tgt = state.target;
   if (state.track) {
-    // seguimiento automático: si no hay blanco, el visible más cercano
     if (!tgt) {
       tgt = visibleHostiles()[0] ?? null;
       if (tgt) sfx.beep(0.5, 1320);
     }
-    if (tgt && powered) turnTorsoTo(p, yawTo(p.pos, tgt.pos), 2.6, dt);
+    aim = tgt ? center(tgt) : null;
   } else if (state.input === 'mouse') {
-    // manual con ratón: el torso sigue al cursor; blanco = enemigo bajo el cursor
+    // el torso sigue al cursor; blanco = enemigo visible bajo el cursor
     raycaster.setFromCamera(mouse.ndc, camera);
-    let best = 12;
     let ground = pickGround(raycaster.ray);
     const hits = raycaster.intersectObjects(world.obstacles.filter(o => o.alive).map(o => o.mesh), false);
     if (hits.length && hits[0].distance < ground.distanceTo(raycaster.ray.origin)) ground = hits[0].point.clone();
+    let best = 12;
     tgt = null;
     for (const e of entities) {
       if (!e.alive || !hostile(e, p) || !isVisible(e)) continue;
@@ -746,50 +749,61 @@ function updatePlayer(dt) {
       const score = raycaster.ray.intersectsSphere(new THREE.Sphere(center(e), 5.5)) ? 0 : d;
       if (score < best) { best = score; tgt = e; }
     }
-    aim = tgt ? center(tgt) : ground.clone().add(_v2.set(0, 1.5, 0));
-    if (powered) turnTorsoTo(p, yawTo(p.pos, aim), 2.6, dt);
+    aim = tgt ? center(tgt) : ground.clone().setY(Math.max(ground.y, heightAt(ground.x, ground.z) + 4));
   } else {
-    // manual con teclado: flechas giran el torso; blanco = enemigo en el cono del torso
-    if (powered) p.torsoYaw = clamp(p.torsoYaw + ax * 1.7 * dt, -TORSO_LIMIT, TORSO_LIMIT);
-    state.aimDist = clamp(state.aimDist + ay * 120 * dt, 15, 320);
-    const ty = p.heading + p.torsoYaw;
-    let best = 0.14;
+    // flechas: apuntan en los ejes de la pantalla (y disparan el grupo 1)
+    const ax = (keys.ArrowRight ? 1 : 0) - (keys.ArrowLeft ? 1 : 0);
+    const az = (keys.ArrowDown ? 1 : 0) - (keys.ArrowUp ? 1 : 0);
+    if (ax || az) state.keyAim = Math.atan2(-ax, -az);
+    const ky = state.keyAim ?? p.heading + p.torsoYaw;
+    let best = 0.2;
     tgt = null;
     for (const e of entities) {
       if (!e.alive || !hostile(e, p) || !isVisible(e)) continue;
-      const ang = Math.abs(wrap(yawTo(p.pos, e.pos) - ty));
+      const ang = Math.abs(wrap(yawTo(p.pos, e.pos) - ky));
       if (ang < best) { best = ang; tgt = e; }
+    }
+    if (tgt) aim = center(tgt);
+    else {
+      const f = fwd(ky, _v2);
+      aim = V().set(p.pos.x + f.x * state.aimDist, 0, p.pos.z + f.z * state.aimDist);
+      aim.y = heightAt(aim.x, aim.z) + 4;
     }
   }
   if (!aim) {
-    if (tgt) aim = center(tgt);
-    else {
-      const f = fwd(p.heading + p.torsoYaw, _v2);
-      aim = V().set(p.pos.x + f.x * state.aimDist, 0, p.pos.z + f.z * state.aimDist);
-      aim.y = heightAt(aim.x, aim.z) + 1.5;
+    const f = fwd(p.heading + p.torsoYaw, _v2);
+    aim = V().set(p.pos.x + f.x * state.aimDist, 0, p.pos.z + f.z * state.aimDist);
+    aim.y = heightAt(aim.x, aim.z) + 4;
+  }
+  const want = yawTo(p.pos, aim);
+  const hasAim = state.track ? !!tgt : true;
+  if (powered && hasAim) {
+    turnTorsoTo(p, want, 2.6, dt);
+    // parado y apuntando fuera del arco del torso: las piernas giran hacia la mira
+    if (!moving && Math.abs(wrap(want - p.heading)) > TORSO_LIMIT * 0.85) {
+      const r = p.turnRate * 1.8 * dt;
+      p.heading = wrap(p.heading + clamp(wrap(want - p.heading), -r, r));
     }
   }
   state.target = tgt;
   state.aim.copy(aim);
   p.pitch = 0;
-  if (keys.KeyC && !state.track) p.torsoYaw *= Math.max(0, 1 - dt * 5);
 
-  // estado de tiro: hace falta blanco visible y torso encarado
+  // estado de tiro: con blanco, el de siempre; sin blanco, fuego libre hacia la mira
   let fire = 'NOTARGET';
-  if (tgt) {
-    const want = yawTo(p.pos, tgt.pos);
+  if (hasAim) {
     const err = Math.abs(wrap(want - (p.heading + p.torsoYaw)));
     const outOfArc = Math.abs(wrap(want - p.heading)) > TORSO_LIMIT + FIRE_ARC * 0.5;
-    fire = err < FIRE_ARC ? 'READY' : outOfArc ? 'ARC' : 'TURNING';
+    fire = err < FIRE_ARC ? (tgt ? 'READY' : 'FREE') : outOfArc ? 'ARC' : 'TURNING';
   }
   state.fireState = fire;
   state.targetDist = tgt ? Math.hypot(tgt.pos.x - p.pos.x, tgt.pos.z - p.pos.z) : 0;
 
-  // disparo (ratón o teclado)
-  const pressed = [mouse.b[0] || keys.Space || keys.KeyJ, mouse.b[2] || keys.KeyF || keys.KeyK, keys.KeyE || keys.KeyL];
-  if (fire === 'READY') {
+  const arrows = !state.track && state.input === 'keys' && (keys.ArrowLeft || keys.ArrowRight || keys.ArrowUp || keys.ArrowDown);
+  const pressed = [mouse.b[0] || keys.Space || keys.KeyJ || arrows, mouse.b[2] || keys.KeyF || keys.KeyK, keys.KeyE || keys.KeyL];
+  if (fire === 'READY' || fire === 'FREE') {
     pressed.forEach((on, grp) => { if (on) fireGroup(p, grp, state.aim, tgt); });
-  } else if (pressed.some(Boolean)) {
+  } else if (pressed.some(Boolean) && fire === 'NOTARGET') {
     state.dryT = (state.dryT ?? 0) - dt;
     if (state.dryT <= 0) { sfx.beep(0.35, 220); state.dryT = 0.5; }   // "clic" sin disparo
   }
@@ -1141,7 +1155,7 @@ function drawTopHud() {
   if (state.track || state.input === 'keys') { const a = proj(state.aim); mx = a.x; my = a.y; }
   const FS = {
     READY: [C.main, 'FUEGO'], TURNING: [C.warn, 'GIRANDO TORSO'],
-    ARC: [C.bad, 'FUERA DE ARCO · GIRA LAS PIERNAS (A/D)'], NOTARGET: ['rgba(134,255,156,0.45)', 'SIN BLANCO VISIBLE'],
+    FREE: [C.main, 'FUEGO'], ARC: [C.bad, 'FUERA DE ARCO DEL TORSO'], NOTARGET: ['rgba(134,255,156,0.45)', 'SIN BLANCO VISIBLE'],
   }[state.fireState ?? 'NOTARGET'];
   const col = FS[0];
   if (p.alive) txt(g, FS[1], mx, my + 24, { size: 8, align: 'center', color: col, glow: 2 });
@@ -1166,8 +1180,7 @@ function drawTopHud() {
   txt(g, `PUNTOS ${String(state.score).padStart(6, '0')}`, 12, 36, { size: 11 });
   txt(g, `HOSTILES ${entities.filter(e => e.alive && hostile(e, player)).length}`, 12, 50, { size: 11, color: C.enemy });
   if (state.track) txt(g, 'SEGUIMIENTO AUTOMÁTICO [R]', 12, 66, { size: 10, color: C.cyan });
-  else txt(g, 'APUNTADO MANUAL [R]', 12, 66, { size: 10, color: C.warn });
-  if (!state.track && state.input === 'keys') txt(g, `ALCANCE MIRA ${Math.round(state.aimDist)}m [↑↓]`, 12, 80, { size: 9, color: C.dim, glow: 0 });
+  else txt(g, state.input === 'keys' ? 'APUNTADO CON FLECHAS [R]' : 'APUNTADO CON RATÓN [R]', 12, 66, { size: 10, color: C.main });
 
   const R = 58;
   frame(g, VW - R * 2 - 18, 8, R * 2 + 10, R * 2 + 10, C.dim, 'RADAR 300m');
@@ -1225,11 +1238,10 @@ function drawMenu() {
     menuRects.push({ x, y, w, h: 50, sel: i });
   });
   const lines = [
-    'W/S ACELERADOR · A/D GIRAR PIERNAS · X PARAR · C CENTRAR TORSO',
-    'EL TORSO SIGUE AL BLANCO MÁS CERCANO · Q/TAB/←→ CAMBIAR BLANCO · R MANUAL',
-    'ESPACIO/J GRUPO 1 · F/K GRUPO 2 · E/L GRUPO 3',
+    'WASD MOVERSE · EL RATÓN APUNTA EL TORSO',
+    'CLIC IZQ GRUPO 1 · CLIC DER GRUPO 2 · E GRUPO 3 (ESPACIO/F TAMBIÉN)',
+    'SIN RATÓN: LAS FLECHAS APUNTAN Y DISPARAN · Q/TAB FIJAR BLANCO · R SEGUIMIENTO',
     'SHIFT PROPULSORES DE SALTO · V VISIÓN TÉRMICA · T PALETA CRT · ESC PAUSA',
-    'RATÓN OPCIONAL: CLIC IZQ/DER DISPARA',
   ];
   lines.forEach((l, i) => txt(g, l, cx, 360 + i * 15, { size: 10, align: 'center', color: C.main, glow: 2 }));
   if (Math.sin(state.time * 4) > 0) txt(g, '↑↓ + ENTER  ·  O PULSE 1 / 2 / 3', cx, 442, { size: 12, align: 'center', color: C.white });
@@ -2062,7 +2074,7 @@ function pilot(u) {
   if (player && player !== u) player.isPlayer = false;
   player = u; u.isPlayer = true; u.cmd = null; u.throttle = 0; u.jetting = false;
   S.view = 'pilot'; S.paused = false; S.sel = [u]; S.drag = null; S.pan = null;
-  state.target = null; state.track = true; state.fireState = 'NOTARGET';
+  state.target = null; state.track = false; state.input = 'mouse'; state.fireState = 'NOTARGET';
   camLook.copy(u.pos);
   for (const k in keys) keys[k] = false;
   mouse.b = [false, false, false];
@@ -2555,10 +2567,10 @@ function drawPilotPanel() {
 // Práctica libre: dianas que reaparecen, sin muerte, lecciones que se marcan solas
 // y cambio de vista en caliente (B).
 const LESSONS = [
-  ['throttle', 'ACELERA', 'W / S'],
-  ['turn', 'GIRA LAS PIERNAS', 'A / D'],
-  ['torso', 'GIRA EL TORSO', '← → o ratón'],
-  ['target', 'CAMBIA DE BLANCO', 'Q / ← →'],
+  ['throttle', 'CAMINA', 'W A S D'],
+  ['turn', 'CAMBIA DE DIRECCIÓN', 'A / D'],
+  ['torso', 'APUNTA EL TORSO', 'ratón o flechas'],
+  ['target', 'FIJA UN BLANCO', 'Q / TAB'],
   ['g0', 'DISPARA GRUPO 1', 'ESPACIO / J'],
   ['g1', 'DISPARA GRUPO 2', 'F / K'],
   ['g2', 'DISPARA GRUPO 3', 'E / L'],
@@ -3057,7 +3069,7 @@ function setupMenuScene() {
 window.addEventListener('keydown', (e) => {
   keys[e.code] = true;
   if (['Space', 'ArrowUp', 'ArrowDown', 'ArrowLeft', 'ArrowRight', 'Tab'].includes(e.code)) e.preventDefault();
-  if (e.code.startsWith('Arrow')) state.input = 'keys';
+  if (e.code.startsWith('Arrow') && !state.track) state.input = 'keys';
   if (e.code === 'KeyT') { state.palette = (state.palette + 1) % 3; sfx.ui(); }
   if (state.screen === 'menu') {
     if (e.code === 'Digit1' || e.code === 'Numpad1') menuStart(0);
@@ -3083,8 +3095,7 @@ window.addEventListener('keydown', (e) => {
     }
     if (e.code === 'KeyR' && !e.repeat) {
       state.track = !state.track;
-      if (state.track) state.input = 'keys';
-      msg(state.track ? 'SEGUIMIENTO AUTOMÁTICO' : 'APUNTADO MANUAL', C.cyan, 1.5);
+      msg(state.track ? 'SEGUIMIENTO AUTOMÁTICO' : 'APUNTADO CON RATÓN / FLECHAS', C.cyan, 1.5);
       sfx.ui();
     }
     if (e.code === 'Escape' || e.code === 'KeyP') state.screen = 'pause';
@@ -3115,7 +3126,9 @@ cv.addEventListener('mousemove', (e) => {
   mouse.x = e.clientX / window.innerWidth;
   mouse.y = e.clientY / window.innerHeight;
   mouse.ndc.set(mouse.x * 2 - 1, -(mouse.y * 2 - 1));
-  if (Math.abs(e.movementX) + Math.abs(e.movementY) > 2 && !state.track) state.input = 'mouse';
+  // el ratón manda: moverlo vuelve al apuntado con ratón (suelta el seguimiento)
+  if (Math.abs(e.movementX) + Math.abs(e.movementY) > 6) { state.input = 'mouse'; if (state.screen === 'play' && !mapView()) state.track = false; }
+  else if (Math.abs(e.movementX) + Math.abs(e.movementY) > 2 && !state.track) state.input = 'mouse';
   if (state.screen === 'play' && mapView() && state.strat.miniDrag) miniMove(mouse.x * VW, mouse.y * VH);
   if (state.screen === 'menu') menuRects.forEach((r, i) => {
     const x = mouse.x * VW, y = mouse.y * VH;

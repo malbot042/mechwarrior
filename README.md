@@ -2,7 +2,7 @@
 
 **▶ Jugar ahora:** https://malbot042.github.io/mechwarrior/
 
-Juego en HTML + JavaScript con Three.js y post-proceso CRT (pantalla plana, sin esquinas redondeadas). Se juega **solo con teclado**; el ratón es opcional.
+Juego en HTML + JavaScript con Three.js y post-proceso CRT (pantalla plana, sin esquinas redondeadas). Se juega como un shooter cenital: **WASD mueve, el ratón apunta y dispara**. Sin ratón, las flechas apuntan y disparan.
 
 ## Cómo jugar
 
@@ -33,11 +33,14 @@ El juego se juega en **vista táctica** (cenital): cámara fija a máxima apertu
 
 ### Apuntado y disparo
 
-- **Seguimiento automático (modo por defecto)**: el blanco es siempre el **enemigo visible más cercano** y el torso gira solo hacia él. Se mantiene mientras siga visible; si cae o se pierde de vista, se fija automáticamente el siguiente más cercano. **Q / Tab** o **→** pasan al siguiente blanco (por distancia) y **←** al anterior.
-- **Sólo se dispara con el torso encarado a un blanco visible** (error menor de ~7°). Mientras el torso gira la retícula está en ámbar (*GIRANDO TORSO*) y las armas no disparan; en verde (*FUEGO*) sí. Si el blanco queda fuera del arco de giro del torso (±109° respecto a las piernas) aparece *FUERA DE ARCO · GIRA LAS PIERNAS*. Sin blanco no se dispara (*SIN BLANCO VISIBLE*); al intentarlo suena un clic seco.
-- **Alcance**: las armas cuyo alcance no llega al blanco no disparan (no gastan calor) y aparecen como *LEJOS* en el panel de armas.
+- **WASD mueve en los ejes de la pantalla** (W arriba, S abajo, A izquierda, D derecha). Las piernas giran solas hacia esa dirección; si la dirección pedida es muy distinta, el mech casi se detiene para girar antes de avanzar.
+- **El ratón apunta el torso**: el torso gira hacia el cursor (como mucho ±109° respecto a las piernas). Si estás parado y apuntas fuera de ese arco, las piernas giran solas hacia la mira.
+- **Disparo**: clic izquierdo dispara G1 y clic derecho G2; E dispara G3 (también Espacio/J, F/K y L). Se dispara en cuanto el torso está encarado a la mira (retícula verde, *FUEGO*). Mientras gira, la retícula está en ámbar (*GIRANDO TORSO*).
+  - Si bajo el cursor hay un **enemigo visible**, ese es el blanco: los disparos van a su centro, los misiles LRM lo persiguen y las armas que no llegan no disparan (salen como *LEJOS* en el panel de armas).
+  - Sin enemigo bajo el cursor es **fuego libre** hacia el punto apuntado: cada arma llega hasta su alcance.
+- **Sin ratón**: las flechas apuntan en los ejes de la pantalla (las diagonales también valen) y disparan G1 mientras se mantienen pulsadas.
+- **Q / Tab** fijan el enemigo visible más cercano y activan el **seguimiento automático**: el torso lo sigue solo y → / ← pasan al siguiente o al anterior. **R** activa o desactiva el seguimiento, y mover el ratón vuelve al apuntado con ratón.
 - Una línea discontinua desde tu mech indica hacia dónde apunta el torso, con el mismo color que la retícula.
-- **R** cambia a **apuntado manual**: las flechas giran el torso (↑↓ ajustan el alcance de la mira) o, con ratón, el torso sigue al cursor; el blanco es el enemigo visible que quede en el cono del torso o bajo el cursor. Las mismas reglas de disparo siguen aplicando.
 
 ### Visibilidad: sólo se fija lo que se ve
 
@@ -61,7 +64,7 @@ Si el blanco deja de verse más de 0,6 s se pierde ("BLANCO PERDIDO"). Los enemi
 | TITÁN | ≈ 29 m |
 | GOLIAT | ≈ 25 m |
 
-- Al despegar el mech gana un impulso hacia delante y en el aire **conserva la velocidad** (el acelerador no actúa hasta tocar suelo).
+- Al despegar el mech gana un impulso hacia delante y en el aire **conserva la velocidad** (WASD no actúa hasta tocar suelo).
 - El **combustible** se gasta mientras empujas (≈ 2 s de depósito) y se recarga en el suelo tras 0,8 s. Cada segundo de propulsión genera **calor** (14/s).
 - Puedes **saltar por encima de los edificios** y **aterrizar en las azoteas** (se convierten en suelo y desde arriba se ve más lejos: la línea de visión sale de la cabina). Al salir del borde caes.
 - **Aterrizaje brusco**: si tocas suelo a más de 26 m/s las piernas reciben daño. Guarda algo de combustible para frenar la caída.
@@ -79,7 +82,7 @@ Alcance, visibilidad y enfrentamiento funcionan igual para ti, tus aliados y los
 | Oculto en bosque a más de 150 m | no se ve (salvo térmica) | no se ve |
 | Blanco | enemigo visible más cercano, se mantiene mientras se vea (0,6 s de margen) | igual (los camiones del convoy cuentan como más cercanos para el enemigo) |
 | Giro del torso | ±109° respecto a las piernas | igual |
-| Disparo | sólo con el blanco visible y el torso encarado (±7°) | igual, y con la línea de tiro libre de compañeros |
+| Disparo | con el torso encarado a la mira (±7°); a un blanco visible o fuego libre | sólo a un blanco visible con el torso encarado, y con la línea de tiro libre de compañeros |
 | Alcance de las armas | las que no llegan no disparan | igual |
 
 La IA conoce la posición de los enemigos cercanos por radar (420 m) y se mueve hacia ellos (*BUSCANDO*), pero no puede fijarlos ni dispararles hasta verlos. La única diferencia es la puntería: tus disparos van al centro del blanco y los de la IA tienen dispersión según su pericia, la distancia y si el blanco se mueve o está en el bosque.
@@ -92,7 +95,7 @@ Modo libre para practicar sin presión:
 - **Dianas que reaparecen**: 3 dianas fijas cerca, 2 dianas móviles y un tanque. Cada diana destruida vuelve a aparecer a los 4 s; **N** crea una diana fija más.
 - **Blancos armados (O)**: por defecto las dianas no disparan; con O empiezan a devolver el fuego para practicar con presión real.
 - **Lecciones** que se marcan solas al hacerlas (I oculta/muestra el panel):
-  acelerar · girar piernas · girar torso · cambiar de blanco · disparar cada grupo · destruir una diana · saltar con propulsores · superar el 70 % de calor · refrigerarse en el agua (si la zona tiene) · derribar un árbol (si hay bosque) · visión térmica.
+  caminar · cambiar de dirección · apuntar el torso · fijar un blanco · disparar cada grupo · destruir una diana · saltar con propulsores · superar el 70 % de calor · refrigerarse en el agua (si la zona tiene) · derribar un árbol (si hay bosque) · visión térmica.
 - Usa el mismo hangar: puedes probar cualquier chasis, configuración, zona y hora.
 
 ### Batalla 5 vs 5
@@ -158,17 +161,15 @@ Mismos mapas, horas y objetivos (asalto, defensa, conquista, escolta) que la bat
 | Tecla | Acción |
 |-------|--------|
 | ↑ / ↓ + Enter (o 1 / 2 / 3) | Elegir modo en el menú |
-| W / S | Subir / bajar acelerador (marcha atrás limitada) |
-| A / D | Girar piernas |
-| Q / Tab · → | Siguiente blanco (por distancia) |
-| ← | Blanco anterior |
-| R | Seguimiento automático (por defecto) ↔ apuntado manual |
-| ← / → · ↑ / ↓ | En apuntado manual: girar torso · alcance de la mira |
-| Espacio / J | Grupo de disparo G1 |
-| F / K | Grupo de disparo G2 |
+| WASD | Moverse (ejes de la pantalla) |
+| Ratón | Apuntar el torso |
+| Clic izq. / Espacio / J | Grupo de disparo G1 |
+| Clic der. / F / K | Grupo de disparo G2 |
 | E / L | Grupo de disparo G3 |
+| Flechas | Sin ratón: apuntar y disparar G1 |
+| Q / Tab | Fijar el blanco más cercano (seguimiento automático); → / ← siguiente / anterior |
+| R | Seguimiento automático on/off |
 | Shift (mantener) | Propulsores de salto |
-| X | Parar · C centrar torso |
 | V | Visión térmica on/off |
 | T | Paleta CRT: color / ámbar / fósforo verde |
 | Esc / P | Pausa (Enter continuar, H hangar, M menú) |
@@ -176,8 +177,6 @@ Mismos mapas, horas y objetivos (asalto, defensa, conquista, escolta) que la bat
 | Z (mantener) | Batalla: eyección voluntaria |
 | O · N · I | Sólo entrenamiento: blancos armados · nueva diana · panel de lecciones |
 
-
-**Con ratón (opcional):** clic izq. = G1, clic der. = G2. En apuntado manual (R) el torso sigue al cursor.
 
 ## Hangar
 
