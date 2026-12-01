@@ -17,7 +17,7 @@ También funciona tal cual en GitHub Pages: la versión publicada de este reposi
 
 ### Flujo
 
-**Menú → hangar → misión.** En el menú eliges modo (↑↓ + Enter o teclas 1 / 2); en el hangar configuras el mech y la misión (mapa, hora y, en batalla, el objetivo); con Enter despliegas. Al terminar, Enter te devuelve al hangar.
+**Menú → hangar → misión.** En el menú eliges modo (↑↓ + Enter o teclas 1 / 2 / 3); en el hangar configuras el mech y la misión (mapa, hora y, en batalla, el objetivo); con Enter despliegas. Al terminar, Enter te devuelve al hangar.
 
 ### Modos
 
@@ -25,6 +25,7 @@ También funciona tal cual en GitHub Pages: la versión publicada de este reposi
 |------|-------------|
 | **[1] ENTRENAMIENTO** | Práctica libre para aprender los controles: dianas, lecciones, sin muerte. |
 | **[2] BATALLA 5 VS 5** | Tu escuadra contra otra con cuatro objetivos: asalto, defensa, conquista y escolta de convoy. |
+| **[3] ESTRATEGIA 6 VS 6** | Diriges una compañía de seis mechs desde un mapa cenital 2D: la despliegas, das órdenes a cada unidad y puedes pilotar cualquiera de ellas. |
 
 ### Vista
 
@@ -127,11 +128,36 @@ En todos los objetivos, además, gana quien deje al otro **sin refuerzos y sin m
 
 Cada orden se confirma por radio (un aliado responde). El panel **ESCUADRA** (bajo el radar) muestra la orden activa y, por aliado, blindaje y estado (SIGUIENDO, ATACANDO, AL PUNTO, COMBATE, AVANZANDO, BUSCANDO, EYECTADO…). El blanco ordenado lleva una marca azul **ESCUADRA** en el HUD.
 
+### Estrategia 6 vs 6
+
+Mismos mapas, horas y objetivos (asalto, defensa, conquista, escolta) que la batalla, pero tú eres el comandante. La unidad 1 (LANZA-1) es el mech que configuras en el hangar; las otras cinco son mechs estándar. El enemigo también tiene seis.
+
+**1. Despliegue** (la simulación está detenida): el mapa muestra la **zona de despliegue** alrededor de tu base. Arrastra cada mech a su sitio, o selecciona varios y haz clic derecho para colocarlos en formación. **Enter** comienza el combate.
+
+**2. Combate** en el **mapa táctico** (cámara ortográfica cenital, norte arriba):
+
+| Entrada | Acción |
+|---------|--------|
+| Clic · arrastrar una caja | Seleccionar unidades (Mayús añade/quita) |
+| 1-6 · 0 / º | Seleccionar unidad por número · toda la compañía (doble pulsación centra la cámara) |
+| Clic derecho en el suelo | **Mover** en formación; las unidades disparan a lo que vean mientras avanzan y al llegar **mantienen** la posición |
+| Mayús + clic derecho | Añadir un **punto de ruta** |
+| Clic derecho sobre un enemigo detectado | **Atacar** ese blanco (lo persiguen hasta destruirlo) |
+| H · L | **Mantener** posición · **Libre acción** (comportamiento automático según el objetivo) |
+| Espacio | **Pausa táctica**: el tiempo se detiene pero puedes seguir dando órdenes |
+| Enter · doble clic | **Pilotar** la unidad seleccionada con los controles normales; **Enter** vuelve al mapa (la unidad queda manteniendo posición) |
+| WASD / flechas · rueda / + − · botón central | Desplazar · zoom · arrastrar el mapa; C centra en la selección; clic en el minimapa mueve la vista |
+
+- **Niebla de guerra**: en el mapa sólo aparecen los enemigos que alguna unidad tuya ve (mismas reglas de alcance y línea de visión de siempre). Al perderlos queda un rombo punteado con **?** en su última posición conocida.
+- Iconos: rectángulo azul = unidad propia (letra L/M/P/A según la clase, número, rumbo y blindaje); rombo rojo = enemigo. Con una unidad seleccionada se ven su alcance visual y el alcance de sus armas, y las líneas de sus órdenes.
+- Las **tarjetas** de abajo muestran cada unidad: blindaje, calor, orden y estado (o la cuenta atrás del refuerzo si ha caído). Un clic la selecciona y un doble clic la pilota.
+- Si cae el mech que pilotas, vuelves al mapa. Las unidades derribadas reaparecen en la base con el mismo número mientras queden refuerzos.
+
 ### Controles
 
 | Tecla | Acción |
 |-------|--------|
-| ↑ / ↓ + Enter (o 1 / 2) | Elegir modo en el menú |
+| ↑ / ↓ + Enter (o 1 / 2 / 3) | Elegir modo en el menú |
 | W / S | Subir / bajar acelerador (marcha atrás limitada) |
 | A / D | Girar piernas |
 | Q / Tab · → | Siguiente blanco (por distancia) |
@@ -218,7 +244,7 @@ Se eligen en el panel **MISIÓN** del hangar (filas MAPA y HORA); se pueden comb
 ```
 index.html        importmap + arranque
 lib/              three.js r187 (vendorizado, licencia MIT)
-js/main.js        bucle, estado, entidades, armas, IA por equipos, HUD, hangar (UI), entrenamiento, batalla 5 vs 5 (asalto, defensa, conquista, escolta), órdenes de escuadra, eyección, visión térmica
+js/main.js        bucle, estado, entidades, armas, IA por equipos, HUD, hangar (UI), entrenamiento, batalla 5 vs 5 (asalto, defensa, conquista, escolta), órdenes de escuadra, eyección, visión térmica, modo estrategia (despliegue, mapa táctico, órdenes por unidad, niebla de guerra)
 js/data.js        catálogo de armas y chasis, cálculo de estadísticas
 js/hangar.js      escena 3D del hangar
 js/crt.js         shader CRT de post-proceso (incluye paleta térmica)
@@ -230,7 +256,6 @@ js/audio.js       efectos de sonido sintetizados
 
 ## Ideas para seguir
 
-- Pantalla de mapa, órdenes individuales por aliado
 - Variante de escolta inversa (emboscar un convoy enemigo)
 - Progresión: créditos por batalla para desbloquear chasis y armas
 - Gamepad, ajustes de sensibilidad, intensidad del efecto CRT

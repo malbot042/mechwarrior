@@ -2,7 +2,7 @@
 // Dos modos independientes: TÁCTICO (vista cenital) y CABINA (primera persona).
 import * as THREE from 'three';
 import { createCRT } from './crt.js';
-import { buildWorld, heightAt, BOUND, waterLevel, ZONES, TIMES, HEAT } from './world.js';
+import { buildWorld, heightAt, BOUND, WORLD, waterLevel, ZONES, TIMES, HEAT } from './world.js';
 import { buildMech, buildTank, buildTruck, animateMech } from './models.js';
 import { buildHangar } from './hangar.js';
 import { WEAPONS, CHASSIS, MOUNTS, MOUNT_NAME, SLOT_NAME, HEATSINK_PER_TON, chassisById, optionsFor, usedTons, stats, defaultConfig, defaultGroup } from './data.js';
@@ -34,6 +34,10 @@ const scene = new THREE.Scene();
 const FOV_TOP = 40;
 const camera = new THREE.PerspectiveCamera(FOV_TOP, 16 / 9, 0.05, 1400);
 scene.add(camera);
+// cámara del mapa estratégico: ortográfica y cenital (norte arriba)
+const mapCam = new THREE.OrthographicCamera(-100, 100, 100, -100, 1, 2000);
+mapCam.up.set(0, 0, -1);
+scene.add(mapCam);
 let world = buildWorld(scene, 'desierto', 'dusk');
 function ensureWorld(zone, time) {
   if (world.zone === zone && world.time === time) return;
@@ -96,7 +100,11 @@ const clamp = THREE.MathUtils.clamp;
 const yawTo = (from, to) => Math.atan2(-(to.x - from.x), -(to.z - from.z));
 const fwd = (yaw, out = V()) => out.set(-Math.sin(yaw), 0, -Math.cos(yaw));
 const center = (e, out = V()) => out.set(e.pos.x, e.pos.y + e.centerH, e.pos.z);
-const volAt = (p) => player ? clamp(1 - p.distanceTo(player.pos) / 420, 0, 1) : 0.5;
+// oyente: el mech pilotado o, en el mapa estratégico, el centro de la vista
+const listener = () => (mapView() ? _vL.set(state.strat.cam.x, 0, state.strat.cam.z) : player ? player.pos : null);
+const _vL = V();
+const volAt = (p) => { const l = listener(); return l ? clamp(1 - Math.hypot(p.x - l.x, p.z - l.z) / (mapView() ? 380 : 420), 0, 1) : 0.5; };
+const mapView = () => !!state.strat && state.strat.view === 'map' && state.screen !== 'menu' && state.screen !== 'hangar';
 function msg(text, color = C.main, dur = 3) {
   state.msgs.push({ text, color, t: dur, dur });
   // como máximo 4 mensajes temporales en pantalla
@@ -120,7 +128,7 @@ function createMech(o) {
     jump: o.jump ?? 0, jumpFuel: 1, jumpBurn: 1 / (1.4 + 0.8 * (o.jump ?? 0)), jumpThrust: 30 + 10 * (o.jump ?? 0),
     airborne: false, vy: 0, jetting: false,
     ai: o.ai ? { range: o.ai.range, skill: o.ai.skill, t: 2, strafe: Math.random() < 0.5 ? 1 : -1, fireT: 1.5, stuck: 0, avoid: 0 } : null,
-    value: o.value ?? 100,
+    value: o.value ?? 100, chId: o.chId,
   };
 }
 
@@ -135,7 +143,7 @@ function mechFromChassis(ch, cfg, o = {}) {
     isPlayer: o.isPlayer, team: o.team, name: o.name ?? ch.name, jump: ch.jump, colors: o.colors ?? ch.colors, scale: ch.scale, loadout,
     maxSpeed: ch.maxSpeed * (o.speedMult ?? 1), turnRate: ch.turnRate, dissip: st.dissip, armor,
     weapons: MOUNTS.filter(m => cfg[m]?.w).map(m => ({ def: cfg[m].w, mount: m, sec: m, group: cfg[m].g })),
-    ai: o.ai, value: o.value,
+    ai: o.ai, value: o.value, chId: ch.id,
   });
 }
 const quickCfg = (obj) => Object.fromEntries(MOUNTS.map(m => [m, { w: obj[m] ?? null, g: defaultGroup(obj[m]) }]));
@@ -200,7 +208,7 @@ function clearWorld() {
     for (const p of state.battle.points || []) scene.remove(p.beacon.group);
     if (state.battle.extractBeacon) scene.remove(state.battle.extractBeacon.group);
   }
-  state.battle = null; state.ejected = false; state.ejectHold = 0;
+  state.battle = null; state.ejected = false; state.ejectHold = 0; state.strat = null;
   if (state.headlight) { scene.remove(state.headlight, state.headlight.target); state.headlight.dispose(); state.headlight = null; }
   for (const e of entities) scene.remove(e.model.root);
   entities = [];
@@ -349,6 +357,9 @@ function damageObs(o, amount, point) {
 }
 
 function kill(e) {
+  // estrategia: si cae el mech pilotado, el mando vuelve al mapa
+  if (state.strategy && e.isPlayer) { e.isPlayer = false; leavePilot(); }
+  if (state.strategy && e.team === 'A' && e.kind === 'mech' && state.battle && !state.battle.over) state.deaths++;
   e.alive = false;
   e.throttle = 0; e.speed = 0;
   const c = center(e);
@@ -372,7 +383,7 @@ function kill(e) {
     if (state.target === e) state.target = null;
     msg(`${e.name} DERRIBADO — PILOTO EYECTADO`, C.ally, 2.5);
   } else {
-    const mine = !state.battleMode || e.lastHitBy === player;
+    const mine = state.strategy ? e.lastHitBy?.team === 'A' : !state.battleMode || e.lastHitBy === player;
     if (mine) { state.score += e.value; state.kills++; }
     else state.score += Math.round(e.value * 0.25);
     if (state.training) { lesson('kill'); state.respawns.push({ type: e.trainType ?? 'static', t: 4 }); }
@@ -794,8 +805,12 @@ function updateAI(e, dt) {
   if (e.shutdown > 0) { e.throttle = 0; return; }
   ai.t -= dt; ai.fireT -= dt; ai.scan = (ai.scan ?? 0) - dt;
   // orden de escuadra (sólo aliados del jugador en batalla)
-  const ord = state.battleMode && state.battle && e.team === 'A' ? state.battle.order : null;
-  const ordType = ord ? ord.type : 'free';
+  const ord = state.battleMode && state.battle && e.team === 'A' && !state.strategy ? state.battle.order : null;
+  // estrategia: orden individual de la unidad (mover · mantener · atacar; null = libre)
+  const cmd = state.strategy ? e.cmd : null;
+  if (cmd && cmd.type === 'attack' && !cmd.target.alive) e.cmd = { type: 'hold', pos: e.pos.clone() };
+  const ordType = e.cmd && state.strategy ? e.cmd.type : ord ? ord.type : 'free';
+  const ordTarget = e.cmd && state.strategy ? e.cmd.target : ord?.target;
   // ¿sigue viendo a su blanco? (mismas reglas que el jugador)
   ai.visT = (ai.visT ?? 0) - dt;
   if (ai.target && ai.visT <= 0) {
@@ -803,8 +818,8 @@ function updateAI(e, dt) {
     if (canSee(e, ai.target)) ai.seenT = state.time;
   }
   const seesTarget = () => ai.target && ai.target.alive && ai.seenT !== undefined && state.time - ai.seenT < VIS_GRACE;
-  if (ordType === 'attack' && ord.target.alive) {
-    if (ai.target !== ord.target) { ai.target = ord.target; ai.seenT = undefined; ai.visT = 0; }
+  if (ordType === 'attack' && ordTarget.alive) {
+    if (ai.target !== ordTarget) { ai.target = ordTarget; ai.seenT = undefined; ai.visT = 0; }
   } else if (!seesTarget() && ai.scan <= 0) {
     // nuevo blanco: el enemigo visible más cercano (los camiones del convoy pesan más)
     ai.scan = 0.6 + Math.random() * 0.6;
@@ -835,10 +850,28 @@ function updateAI(e, dt) {
   let desired = e.heading;
   e.throttle = 0;
   const goal = ordType === 'point' && ord.point ? ord.point.pos : ai.goal;
+  const sc = state.strategy ? e.cmd : null;
   const dGoal = goal ? Math.hypot(goal.x - e.pos.x, goal.z - e.pos.z) : 0;
   const dT = tgt ? Math.hypot(tgt.pos.x - e.pos.x, tgt.pos.z - e.pos.z) : Infinity;
   const R = state.battle ? state.battle.radius : 0;
-  if (ordType === 'follow' && player.alive) {
+  if (sc && sc.type === 'move') {
+    // ir por los puntos de ruta; al llegar al último, mantener la posición
+    const wp = sc.path[0];
+    const d = Math.hypot(wp.x - e.pos.x, wp.z - e.pos.z);
+    if (d < 7) {
+      sc.path.shift();
+      if (!sc.path.length) { e.cmd = { type: 'hold', pos: wp.clone() }; ai.status = 'EN POSICIÓN'; }
+    }
+    if (e.cmd === sc) { desired = yawTo(e.pos, sc.path[0]); e.throttle = d > 30 ? 1 : 0.35 + d / 30 * 0.65; ai.status = 'MOVIENDO'; }
+  } else if (sc && sc.type === 'hold') {
+    const d = Math.hypot(sc.pos.x - e.pos.x, sc.pos.z - e.pos.z);
+    if (d > 12) { desired = yawTo(e.pos, sc.pos); e.throttle = d > 30 ? 1 : 0.5; ai.status = 'REAGRUPANDO'; }
+    else {
+      ai.status = tgt && visibleTgt ? 'FUEGO EN POSICIÓN' : 'EN POSICIÓN';
+      // si el blanco queda fuera del arco del torso, girar las piernas sin moverse
+      if (tgt && visibleTgt && Math.abs(wrap(yawTo(e.pos, tgt.pos) - e.heading)) > TORSO_LIMIT * 0.8) desired = yawTo(e.pos, tgt.pos);
+    }
+  } else if (ordType === 'follow' && player.alive) {
     // formación en cuña detrás del jugador
     const slot = followSlot(e);
     const d = Math.hypot(slot.x - e.pos.x, slot.z - e.pos.z);
@@ -997,6 +1030,7 @@ function updateCamera(dt) {
     camera.lookAt(c.x, c.y + 6, c.z);
     return;
   }
+  if (mapView()) { updateMapCamera(); return; }
   const p = player;
   const shake = state.shake;
   const pod = state.ejected ? playerPod() : null;
@@ -1178,16 +1212,17 @@ function drawMenu() {
   const opts = [
     ['1', 'ENTRENAMIENTO', 'práctica libre · dianas · lecciones de control'],
     ['2', 'BATALLA 5 VS 5', 'asalto · defensa · conquista · escolta de convoy'],
+    ['3', 'ESTRATEGIA 6 VS 6', 'mapa cenital · despliega y dirige tu compañía · pilota cualquier mech'],
   ];
   menuRects = [];
   opts.forEach(([k, a, b], i) => {
-    const y = 182 + i * 70, w = 420, x = cx - w / 2;
+    const y = 160 + i * 60, w = 440, x = cx - w / 2;
     const hover = state.menuSel === i;
-    frame(g, x, y, w, 54, hover ? C.main : C.dim);
-    if (hover) { g.fillStyle = 'rgba(134,255,156,0.08)'; g.fillRect(x, y, w, 54); }
-    txt(g, `[${k}] ${a}`, x + 16, y + 24, { size: 17, color: i === 0 ? C.cyan : C.warn });
-    txt(g, b, x + 16, y + 42, { size: 10, color: C.dim, glow: 0 });
-    menuRects.push({ x, y, w, h: 54, sel: i });
+    frame(g, x, y, w, 50, hover ? C.main : C.dim);
+    if (hover) { g.fillStyle = 'rgba(134,255,156,0.08)'; g.fillRect(x, y, w, 50); }
+    txt(g, `[${k}] ${a}`, x + 16, y + 22, { size: 17, color: [C.cyan, C.warn, C.ally][i] });
+    txt(g, b, x + 16, y + 40, { size: 10, color: C.dim, glow: 0 });
+    menuRects.push({ x, y, w, h: 50, sel: i });
   });
   const lines = [
     'W/S ACELERADOR · A/D GIRAR PIERNAS · X PARAR · C CENTRAR TORSO',
@@ -1196,8 +1231,8 @@ function drawMenu() {
     'SHIFT PROPULSORES DE SALTO · V VISIÓN TÉRMICA · T PALETA CRT · ESC PAUSA',
     'RATÓN OPCIONAL: CLIC IZQ/DER DISPARA',
   ];
-  lines.forEach((l, i) => txt(g, l, cx, 358 + i * 15, { size: 10, align: 'center', color: C.main, glow: 2 }));
-  if (Math.sin(state.time * 4) > 0) txt(g, '↑↓ + ENTER  ·  O PULSE 1 / 2', cx, 442, { size: 12, align: 'center', color: C.white });
+  lines.forEach((l, i) => txt(g, l, cx, 360 + i * 15, { size: 10, align: 'center', color: C.main, glow: 2 }));
+  if (Math.sin(state.time * 4) > 0) txt(g, '↑↓ + ENTER  ·  O PULSE 1 / 2 / 3', cx, 442, { size: 12, align: 'center', color: C.white });
   txt(g, `PALETA: ${['COLOR', 'ÁMBAR', 'FÓSFORO VERDE'][state.palette]}`, 10, VH - 10, { size: 9, color: C.dim, glow: 0 });
 }
 let menuRects = [];
@@ -1206,12 +1241,12 @@ function drawHud() {
   g.clearRect(0, 0, VW, VH);
   if (state.screen === 'menu') { drawMenu(); return; }
   if (state.screen === 'hangar') { drawHangar(); return; }
-  drawTopHud();
+  if (mapView()) drawStrategyMap(); else drawTopHud();
   if (state.battleMode) { drawBattleHud(); if (state.battle && state.screen !== 'result') drawSquadPanel(); }
   if (state.training && state.screen === 'play') drawLessons();
   if (state.thermal) txt(g, '◉ TÉRMICO [V]', VW / 2, state.battleMode ? 68 : 16, { size: 10, align: 'center', color: C.warn });
   drawMessages();
-  if (player.shutdown > 0 && state.screen === 'play') {
+  if (mapView()) { /* sin avisos del mech pilotado */ } else if (player.shutdown > 0 && state.screen === 'play') {
     txt(g, `APAGADO — REINICIO EN ${player.shutdown.toFixed(1)}s`, VW / 2, VH * 0.6, { size: 14, align: 'center', color: C.bad });
   } else if (player.heat > 80 && state.screen === 'play' && Math.sin(state.time * 10) > 0) {
     txt(g, '¡PELIGRO: CALOR CRÍTICO!', VW / 2, VH * 0.6, { size: 13, align: 'center', color: C.bad });
@@ -1249,14 +1284,22 @@ const pods = [];
 const lim = (v) => { v.x = clamp(v.x, -BOUND + 30, BOUND - 30); v.z = clamp(v.z, -BOUND + 30, BOUND - 30); return v; };
 
 function battleMech(type, team, idx) {
-  const t = ENEMY_TYPES[type];
-  const e = mechFromChassis(chassisById(t.ch), quickCfg(t.cfg), {
-    team, name: team === 'A' ? `LANZA-${idx}` : `${t.name}-${idx}`,
-    colors: team === 'A' ? ALLY_COLORS : ENEMY_COLORS[t.colors],
-    armorMult: 0.9, speedMult: t.speedMult, value: t.value, ai: t.ai,
-  });
+  let e;
+  if (type === 'cmd') {
+    // estrategia: el mech configurado en el hangar es la unidad 1 de la compañía
+    const ch = chassisById(hangar.chassis), cfg = cfgFor(ch), st = stats(ch, cfg);
+    e = mechFromChassis(ch, cfg, { team, name: `LANZA-${idx}`, value: 200, ai: { range: clamp(st.maxRange * 0.55, 90, 220), skill: 0.8 } });
+  } else {
+    const t = ENEMY_TYPES[type];
+    e = mechFromChassis(chassisById(t.ch), quickCfg(t.cfg), {
+      team, name: team === 'A' ? `LANZA-${idx}` : `${t.name}-${idx}`,
+      colors: team === 'A' ? ALLY_COLORS : ENEMY_COLORS[t.colors],
+      armorMult: 0.9, speedMult: t.speedMult, value: t.value, ai: t.ai,
+    });
+  }
   e.btype = type;
   if (team === 'A') e.slot = (idx - 2) % 4;
+  if (state.strategy && team === 'A') e.sid = idx;          // nº de unidad (teclas 1-6)
   e.ai.sense = 420;
   assignRole(e);
   return e;
@@ -1301,6 +1344,7 @@ function spawnAtBase(e, team) {
   entities.push(e);
   moveEntity(e, 0.016);
   if (e.ai) assignRole(e);
+  if (state.strategy && team === 'A' && e.ai) e.cmd = { type: 'hold', pos: e.pos.clone() };
   return e;
 }
 
@@ -1468,12 +1512,13 @@ function startBattle() {
     b.base = { A: lim(route[0].clone().addScaledVector(d0, -45)), B: lim(amb.addScaledVector(side, 170)) };
   }
   // escuadras
+  state.ejected = false; state.ejectHold = 0; state.deaths = 0;
+  if (state.strategy) { startStrategy(); return; }
   player.name = 'LANZA-1';
   entities.splice(entities.indexOf(player), 1);
   spawnAtBase(player, 'A');
   ROSTER.A.forEach((t, i) => spawnAtBase(battleMech(t, 'A', i + 2), 'A'));
   ROSTER.B.forEach((t, i) => spawnAtBase(battleMech(t, 'B', i + 1), 'B'));
-  state.ejected = false; state.ejectHold = 0; state.deaths = 0;
   const intro = {
     assault: 'ASALTO — CAPTURAD EL PUNTO ALFA', defense: 'DEFENSA — PROTEGED EL PUNTO ALFA',
     conquest: `CONQUISTA — CONTROLAD LOS PUNTOS · META ${BATTLE.conquestGoal}`, escort: 'ESCOLTA — LLEVAD EL CONVOY A LA EXTRACCIÓN',
@@ -1632,7 +1677,10 @@ function updateBattle(dt) {
     if (r.t > 0) continue;
     b.respawns.splice(i, 1);
     if (r.player) respawnPlayer();
-    else spawnAtBase(battleMech(r.type, r.team, ++b.counter[r.team]), r.team);
+    else {
+      const e = spawnAtBase(battleMech(r.type, r.team, r.sid ?? ++b.counter[r.team]), r.team);
+      if (state.strategy && r.team === 'A') { msg(`${e.name} REINCORPORADO EN LA BASE`, C.ally, 2.5); sfx.radio(); }
+    }
   }
   if (b.order.type === 'attack' && !b.order.target.alive) {
     b.order = { type: 'free' };
@@ -1640,7 +1688,7 @@ function updateBattle(dt) {
     sfx.radio();
   }
   // eyección manual (mantener Z)
-  if (player.alive && keys.KeyZ) {
+  if (player.alive && keys.KeyZ && (!state.strategy || state.strat.view === 'pilot')) {
     state.ejectHold += dt;
     if (state.ejectHold > 1.2) { state.ejectHold = 0; player.lastHitBy = null; kill(player); }
   } else state.ejectHold = 0;
@@ -1671,7 +1719,7 @@ function battleKill(e) {
   if (e.kind === 'mech') eject(e, e.isPlayer);
   if (b.tickets[e.team] > 0) {
     b.tickets[e.team]--;
-    b.respawns.push({ team: e.team, type: e.btype, player: e.isPlayer, t: e.isPlayer ? BATTLE.respawnPlayer : BATTLE.respawnAI });
+    b.respawns.push({ team: e.team, type: e.btype, sid: e.sid, player: e.isPlayer, t: e.isPlayer ? BATTLE.respawnPlayer : BATTLE.respawnAI });
   }
 }
 
@@ -1697,8 +1745,8 @@ const cssOwner = (t) => (t === 'A' ? C.ally : t === 'B' ? C.enemy : C.white);
 function drawBattleHud() {
   const b = state.battle;
   if (!b) return;
-  // marcadores
-  if (b.mode === 'escort') {
+  // marcadores (en el mapa estratégico se dibujan sobre el propio mapa)
+  if (mapView()) { /* nada */ } else if (b.mode === 'escort') {
     drawPlaceMarker(b.extract, 'EXTRACCIÓN', '#40ff80', 0);
     const lead = convoyLead();
     if (lead) drawPlaceMarker(lead.pos, 'CONVOY', C.white, 0);
@@ -1748,7 +1796,7 @@ function drawBattleHud() {
   txt(g, tt, cx, by + 34, { size: 11, align: 'center', color: b.timer < 60 ? C.bad : C.white });
   // mechs vivos por equipo (y camiones en escolta)
   const alive = (t) => entities.filter(e => e.alive && e.team === t && e.kind === 'mech').length;
-  for (let i = 0; i < 5; i++) {
+  for (let i = 0; i < (b.size ?? 5); i++) {
     g.fillStyle = i < alive('A') ? C.ally : 'rgba(95,168,255,0.2)'; g.fillRect(x + i * 8, by + 28, 6, 4);
     g.fillStyle = i < alive('B') ? C.enemy : 'rgba(255,90,64,0.2)'; g.fillRect(x + w - 6 - i * 8, by + 28, 6, 4);
   }
@@ -1830,6 +1878,7 @@ function issueOrder(type) {
 
 // panel de estado de la escuadra
 function drawSquadPanel() {
+  if (state.strategy) { if (!mapView()) drawPilotPanel(); return; }
   const b = state.battle;
   const allies = entities.filter(e => e.team === 'A' && !e.isPlayer && e.ai && (e.alive || e.deadT < 6))
     .sort((a, c) => (a.slot ?? 0) - (c.slot ?? 0)).slice(0, 4);
@@ -1848,6 +1897,658 @@ function drawSquadPanel() {
     txt(g, e.alive ? (e.ai.status ?? '—') : 'EYECTADO', x + w - 6, yy, { size: 7, align: 'right', color: e.alive ? C.dim : C.bad, glow: 0 });
   });
   txt(g, '1 SEGUIR 2 ATACAR 3 OBJETIVO 4 LIBRE', x + 6, y + h - 4, { size: 7, color: C.dim, glow: 0 });
+}
+
+// ---------------------------------------------------------------- estrategia
+// Modo ESTRATEGIA (6 vs 6): la batalla se dirige desde un mapa cenital 2D.
+//   DESPLIEGUE — la simulación está detenida; colocas tus mechs dentro de la
+//                zona de despliegue (arrastrándolos o con clic derecho).
+//   COMBATE    — órdenes por unidad: mover (con ruta), atacar, mantener o
+//                libre acción. ESPACIO pausa táctica. ENTER pilota la unidad
+//                seleccionada con los controles normales; ENTER vuelve al mapa.
+// Niebla de guerra: sólo se ven los enemigos que alguna unidad propia tiene
+// en línea de visión (mismas reglas de visibilidad que el resto del juego).
+const MAP_CAM_H = 700;
+const STRAT_ROSTER = { A: ['cmd', 'medium', 'light', 'heavy', 'medium', 'light'], B: ['light', 'medium', 'heavy', 'medium', 'light', 'heavy'] };
+const DEPLOY_R = 100;
+const INTEL_GRACE = 0.8, GHOST_TIME = 20;
+const ZOOM_MIN = 50, ZOOM_MAX = 300;
+const hasIntel = (e) => e.alive && e.intelT !== undefined && state.time - e.intelT < INTEL_GRACE;
+const myUnits = () => entities.filter(e => e.alive && e.team === 'A' && e.kind === 'mech').sort((a, b) => (a.sid ?? 99) - (b.sid ?? 99));
+const shiftHeld = () => !!(keys.ShiftLeft || keys.ShiftRight);
+const CLS_LETTER = { halcon: 'L', centinela: 'M', titan: 'P', goliat: 'A' };
+const clsOf = (e) => CLS_LETTER[e.chId] ?? '?';
+
+// conversión mapa <-> pantalla (cámara ortográfica cenital, norte arriba)
+const halfW = () => state.strat.zoom * VW / VH;
+const m2s = (x, z) => { const S = state.strat; return { x: (x - S.cam.x) / halfW() * VW / 2 + VW / 2, y: (z - S.cam.z) / S.zoom * VH / 2 + VH / 2 }; };
+const s2m = (sx, sy) => { const S = state.strat; return V().set(S.cam.x + (sx - VW / 2) / (VW / 2) * halfW(), 0, S.cam.z + (sy - VH / 2) / (VH / 2) * S.zoom); };
+const mpx = (m) => m / state.strat.zoom * VH / 2;
+const cursorPx = () => ({ x: mouse.x * VW, y: mouse.y * VH });
+
+function startStrategy() {
+  const b = state.battle;
+  b.size = 6; b.counter = { A: 6, B: 6 };
+  // el mech del hangar se reconstruye como unidad 1 (con IA cuando no lo pilotas)
+  scene.remove(player.model.root);
+  entities.splice(entities.indexOf(player), 1);
+  STRAT_ROSTER.A.forEach((t, i) => spawnAtBase(battleMech(t, 'A', i + 1), 'A'));
+  STRAT_ROSTER.B.forEach((t, i) => spawnAtBase(battleMech(t, 'B', i + 1), 'B'));
+  player = entities.find(e => e.sid === 1);
+  const base = b.base.A;
+  state.strat = {
+    phase: 'deploy', view: 'map', paused: false, sel: [], cam: { x: base.x, z: base.z }, zoom: 150,
+    drag: null, pan: null, pings: [], click: { t: -9, e: null }, key: { t: -9, c: null }, cards: [], mini: null,
+  };
+  deployFormation(myUnits(), base, yawTo(base, b.focus));
+  state.strat.sel = myUnits();
+  msg('FASE DE DESPLIEGUE — COLOCA TU COMPAÑÍA', C.warn, 6);
+  msg('ARRASTRA LOS MECHS · ENTER: COMENZAR', C.dim, 6);
+}
+
+// puestos en formación: filas perpendiculares a la dirección de avance
+function formationSlots(n, center, yaw, spacing = 17) {
+  const cols = n <= 3 ? n : Math.ceil(n / 2), rows = Math.ceil(n / cols);
+  const c = Math.cos(yaw), sn = Math.sin(yaw);
+  const out = [];
+  for (let i = 0; i < n; i++) {
+    const ox = (i % cols - (cols - 1) / 2) * spacing, oz = (Math.floor(i / cols) - (rows - 1) / 2) * spacing;
+    out.push({ ox, p: V().set(center.x + c * ox + sn * oz, 0, center.z - sn * ox + c * oz) });
+  }
+  return out;
+}
+// reparte los puestos sin que las unidades se crucen (orden lateral)
+function assignSlots(units, center, yaw) {
+  const slots = formationSlots(units.length, center, yaw);
+  const c = Math.cos(yaw), sn = Math.sin(yaw);
+  const lat = (e) => e.pos.x * c - e.pos.z * sn;
+  const us = [...units].sort((a, b) => lat(a) - lat(b));
+  const ss = slots.map((s, i) => ({ ...s, row: Math.floor(i / (units.length <= 3 ? units.length : Math.ceil(units.length / 2))) }))
+    .sort((a, b) => a.row - b.row || a.ox - b.ox);
+  // fila a fila, de izquierda a derecha
+  const pairs = [];
+  let k = 0;
+  const rows = [...new Set(ss.map(s => s.row))];
+  for (const r of rows) {
+    const rs = ss.filter(s => s.row === r);
+    const ru = us.slice(k, k + rs.length).sort((a, b) => lat(a) - lat(b));
+    rs.forEach((s, i) => pairs.push([ru[i], s.p]));
+    k += rs.length;
+  }
+  return pairs;
+}
+
+const inZone = (p) => { const base = state.battle.base.A; return Math.hypot(p.x - base.x, p.z - base.z) <= DEPLOY_R; };
+function clampToZone(p) {
+  const base = state.battle.base.A;
+  const dx = p.x - base.x, dz = p.z - base.z, d = Math.hypot(dx, dz), r = DEPLOY_R - 10;
+  if (d > r) { p.x = base.x + dx / d * r; p.z = base.z + dz / d * r; }
+  return lim(p);
+}
+function placeUnit(e, p, yaw) {
+  const q = clampToZone(p.clone());
+  placeFree(e, q.x, q.z);
+  e.heading = yaw; e.torsoYaw = 0; e.throttle = 0; e.speed = 0;
+  e.cmd = { type: 'hold', pos: e.pos.clone() };
+  moveEntity(e, 1e-4);
+}
+function deployFormation(units, center, yaw) {
+  if (!units.length) return;
+  const c = clampToZone(center.clone());
+  for (const [e, p] of assignSlots(units, c, yaw)) placeUnit(e, p, yaw);
+}
+
+function beginCombat() {
+  const S = state.strat;
+  S.phase = 'battle';
+  for (const e of myUnits()) e.cmd = { type: 'hold', pos: e.pos.clone() };
+  sfx.powerup();
+  const intro = {
+    assault: 'CAPTURAD EL PUNTO ALFA', defense: 'DEFENDED EL PUNTO ALFA',
+    conquest: `CONTROLAD LOS PUNTOS · META ${BATTLE.conquestGoal}`, escort: 'LLEVAD EL CONVOY A LA EXTRACCIÓN',
+  }[state.battle.mode];
+  msg(`¡COMBATE! ${intro}`, C.warn, 4);
+}
+
+// ---- órdenes
+function ack(units, text) {
+  const a = units[Math.floor(Math.random() * units.length)];
+  const reply = ['RECIBIDO', 'ENTENDIDO', 'EN MARCHA', 'AFIRMATIVO', 'A LA ORDEN'][Math.floor(Math.random() * 5)];
+  msg(`${units.length > 1 ? `${units.length} UNIDADES` : a.name}: ${text} — ${reply}`, C.ally, 2);
+  sfx.radio();
+}
+const ping = (p, col) => state.strat.pings.push({ x: p.x, z: p.z, col, t: 0.8 });
+function orderMove(units, target, append) {
+  if (!units.length) return;
+  const cx = units.reduce((s, e) => s + e.pos.x, 0) / units.length, cz = units.reduce((s, e) => s + e.pos.z, 0) / units.length;
+  const yaw = Math.hypot(target.x - cx, target.z - cz) > 1 ? yawTo(_v1.set(cx, 0, cz), target) : units[0].heading;
+  for (const [e, p] of assignSlots(units, target, yaw)) {
+    lim(p);
+    if (append && e.cmd?.type === 'move') e.cmd.path.push(p);
+    else e.cmd = { type: 'move', path: [p] };
+    e.ai.scan = 0;
+  }
+  ping(target, C.main);
+  ack(units, append ? 'PUNTO DE RUTA' : 'MOVIENDO');
+}
+function orderAttack(units, target) {
+  for (const e of units) { e.cmd = { type: 'attack', target }; e.ai.scan = 0; }
+  ping(target.pos, C.enemy);
+  ack(units, `ATACANDO A ${target.name}`);
+}
+function orderHold(units) {
+  if (!units.length) return;
+  for (const e of units) e.cmd = { type: 'hold', pos: e.pos.clone() };
+  ack(units, 'MANTENIENDO POSICIÓN');
+}
+function orderFree(units) {
+  if (!units.length) return;
+  for (const e of units) { e.cmd = null; e.ai.scan = 0; }
+  ack(units, 'LIBRE ACCIÓN');
+}
+function cmdName(e) {
+  const c = e.cmd;
+  if (e.isPlayer) return 'PILOTADO';
+  if (!c) return 'LIBRE';
+  if (c.type === 'move') return c.path.length > 1 ? `RUTA ×${c.path.length}` : 'MOVER';
+  if (c.type === 'attack') return `ATACAR ${c.target.name}`;
+  return 'MANTENER';
+}
+
+// ---- pilotar una unidad
+function pilot(u) {
+  const S = state.strat;
+  if (!u || !u.alive || S.phase !== 'battle') return;
+  if (player && player !== u) player.isPlayer = false;
+  player = u; u.isPlayer = true; u.cmd = null; u.throttle = 0; u.jetting = false;
+  S.view = 'pilot'; S.paused = false; S.sel = [u]; S.drag = null; S.pan = null;
+  state.target = null; state.track = true; state.fireState = 'NOTARGET';
+  camLook.copy(u.pos);
+  for (const k in keys) keys[k] = false;
+  mouse.b = [false, false, false];
+  sfx.powerup();
+  msg(`PILOTANDO ${u.name} · ENTER: VOLVER AL MAPA`, C.cyan, 3);
+}
+function leavePilot() {
+  const S = state.strat;
+  if (!S || S.view !== 'pilot') return;
+  const u = player;
+  if (u.isPlayer) { u.isPlayer = false; u.jetting = false; if (u.alive) u.cmd = { type: 'hold', pos: u.pos.clone() }; }
+  S.view = 'map';
+  S.cam.x = u.pos.x; S.cam.z = u.pos.z;
+  state.target = null;
+  mouse.b = [false, false, false];
+  msg('MAPA TÁCTICO', C.cyan, 1.5);
+}
+
+// ---- inteligencia compartida: lo que ve cualquier unidad propia
+let intelTimer = 0;
+function updateIntel(dt) {
+  intelTimer -= dt;
+  if (intelTimer > 0) return;
+  intelTimer = 0.25;
+  const mine = entities.filter(e => e.alive && e.team === 'A' && e.kind === 'mech');
+  const eyes = mine.map(e => eyeOf(e));
+  for (const t of entities) {
+    if (!t.alive || t.team !== 'B') continue;
+    let seen = mine.some(a => a.ai && !a.isPlayer && a.ai.target === t && a.ai.seenT !== undefined && state.time - a.ai.seenT < VIS_GRACE);
+    for (let i = 0; !seen && i < mine.length; i++) seen = canSee(mine[i], t, eyes[i]);
+    if (seen) { t.intelT = state.time; (t.lastKnown ??= V()).copy(t.pos); t.lastKnownT = state.time; }
+  }
+}
+
+// ---- cámara y entrada continua
+function clampCam() {
+  const S = state.strat, half = WORLD / 2;
+  S.zoom = clamp(S.zoom, ZOOM_MIN, ZOOM_MAX);
+  const hw = halfW(), hh = S.zoom;
+  S.cam.x = hw >= half ? 0 : clamp(S.cam.x, -half + hw, half - hw);
+  S.cam.z = hh >= half ? 0 : clamp(S.cam.z, -half + hh, half - hh);
+}
+function zoomAt(factor, sx, sy) {
+  const S = state.strat;
+  const before = s2m(sx, sy);
+  S.zoom = clamp(S.zoom * factor, ZOOM_MIN, ZOOM_MAX);
+  const after = s2m(sx, sy);
+  S.cam.x += before.x - after.x; S.cam.z += before.z - after.z;
+  clampCam();
+}
+function updateMapCamera() {
+  const S = state.strat, hh = S.zoom, hw = halfW();
+  mapCam.left = -hw; mapCam.right = hw; mapCam.top = hh; mapCam.bottom = -hh;
+  mapCam.updateProjectionMatrix();
+  mapCam.position.set(S.cam.x, MAP_CAM_H, S.cam.z);
+  mapCam.lookAt(S.cam.x, 0, S.cam.z);
+}
+function updateStrategy(dt) {
+  const S = state.strat;
+  for (let i = S.pings.length - 1; i >= 0; i--) if ((S.pings[i].t -= dt) <= 0) S.pings.splice(i, 1);
+  S.sel = S.sel.filter(e => e.alive && e.team === 'A');
+  if (S.view !== 'map') return;
+  const sp = S.zoom * 1.6 * dt;
+  const kx = (keys.KeyD || keys.ArrowRight ? 1 : 0) - (keys.KeyA || keys.ArrowLeft ? 1 : 0);
+  const kz = (keys.KeyS || keys.ArrowDown ? 1 : 0) - (keys.KeyW || keys.ArrowUp ? 1 : 0);
+  S.cam.x += kx * sp; S.cam.z += kz * sp;
+  if (S.pan) {
+    const c = cursorPx();
+    S.cam.x = S.pan.x - (c.x - S.pan.sx) / (VW / 2) * halfW();
+    S.cam.z = S.pan.z - (c.y - S.pan.sy) / (VH / 2) * S.zoom;
+  }
+  clampCam();
+}
+function centerOnSelection() {
+  const S = state.strat, list = S.sel.length ? S.sel : myUnits();
+  if (!list.length) return;
+  S.cam.x = list.reduce((s, e) => s + e.pos.x, 0) / list.length;
+  S.cam.z = list.reduce((s, e) => s + e.pos.z, 0) / list.length;
+  clampCam();
+}
+
+// unidad bajo el cursor (en píxeles de pantalla)
+function unitAt(sx, sy, pred, r = 13) {
+  let best = null, bd = r;
+  for (const e of entities) {
+    if (!e.alive || e.kind !== 'mech' || !pred(e)) continue;
+    const s = m2s(e.pos.x, e.pos.z);
+    const d = Math.hypot(s.x - sx, s.y - sy);
+    if (d < bd) { bd = d; best = e; }
+  }
+  return best;
+}
+const inRect = (r, x, y) => r && x >= r.x && x <= r.x + r.w && y >= r.y && y <= r.y + r.h;
+function selectUnit(u, add) {
+  const S = state.strat;
+  if (add) S.sel = S.sel.includes(u) ? S.sel.filter(e => e !== u) : [...S.sel, u];
+  else S.sel = [u];
+  sfx.ui();
+  // doble clic sobre la misma unidad: pilotarla
+  const dbl = state.time - S.click.t < 0.35 && S.click.e === u;
+  S.click = { t: state.time, e: u };
+  if (dbl && !add) pilot(u);
+}
+
+function stratMouseDown(btn) {
+  const S = state.strat, { x, y } = cursorPx();
+  if (btn === 1) { S.pan = { sx: x, sy: y, x: S.cam.x, z: S.cam.z }; return; }
+  if (btn === 2) { stratRightClick(x, y); return; }
+  if (btn !== 0) return;
+  const card = S.cards.find(r => inRect(r, x, y));
+  if (card) { if (card.e) selectUnit(card.e, shiftHeld()); return; }
+  if (inRect(S.mini, x, y)) { S.miniDrag = true; miniMove(x, y); return; }
+  const u = unitAt(x, y, e => e.team === 'A');
+  if (S.phase === 'deploy' && u) {
+    S.drag = { unit: u, sx: x, sy: y };
+    if (!S.sel.includes(u)) S.sel = [u];
+    return;
+  }
+  S.drag = { sx: x, sy: y };
+}
+function miniMove(x, y) {
+  const S = state.strat, m = S.mini;
+  S.cam.x = ((x - m.x) / m.w - 0.5) * WORLD;
+  S.cam.z = ((y - m.y) / m.h - 0.5) * WORLD;
+  clampCam();
+}
+function stratMouseUp(btn) {
+  const S = state.strat, { x, y } = cursorPx();
+  if (btn === 1) { S.pan = null; return; }
+  if (btn !== 0) return;
+  S.miniDrag = false;
+  const d = S.drag;
+  S.drag = null;
+  if (!d) return;
+  const moved = Math.hypot(x - d.sx, y - d.sy) > 5;
+  if (d.unit) {
+    if (moved) {
+      const p = s2m(x, y);
+      if (!inZone(p)) msg('FUERA DE LA ZONA DE DESPLIEGUE', C.warn, 1.5);
+      placeUnit(d.unit, p, d.unit.heading);
+      sfx.ui();
+    } else selectUnit(d.unit, shiftHeld());
+    return;
+  }
+  if (moved) {
+    const x0 = Math.min(x, d.sx), x1 = Math.max(x, d.sx), y0 = Math.min(y, d.sy), y1 = Math.max(y, d.sy);
+    const inBox = myUnits().filter(e => { const s = m2s(e.pos.x, e.pos.z); return s.x >= x0 && s.x <= x1 && s.y >= y0 && s.y <= y1; });
+    S.sel = shiftHeld() ? [...new Set([...S.sel, ...inBox])] : inBox;
+    if (inBox.length) sfx.ui();
+    return;
+  }
+  const u = unitAt(x, y, e => e.team === 'A');
+  if (u) selectUnit(u, shiftHeld());
+  else if (!shiftHeld()) S.sel = [];
+}
+function stratRightClick(x, y) {
+  const S = state.strat, sel = S.sel.filter(e => e.alive);
+  if (S.cards.some(r => inRect(r, x, y)) || inRect(S.mini, x, y)) return;
+  if (!sel.length) { msg('NINGUNA UNIDAD SELECCIONADA', C.dim, 1.2); sfx.beep(0.4, 300); return; }
+  const p = s2m(x, y);
+  if (S.phase === 'deploy') {
+    if (!inZone(p)) msg('FUERA DE LA ZONA DE DESPLIEGUE', C.warn, 1.5);
+    deployFormation(sel, p, yawTo(p, state.battle.focus));
+    ping(clampToZone(p.clone()), C.cyan);
+    sfx.ui();
+    return;
+  }
+  const enemy = unitAt(x, y, e => e.team === 'B' && hasIntel(e), 16);
+  if (enemy) orderAttack(sel, enemy);
+  else orderMove(sel, p, shiftHeld());
+}
+function stratWheel(dy) {
+  const { x, y } = cursorPx();
+  zoomAt(dy > 0 ? 1.15 : 1 / 1.15, x, y);
+}
+
+// teclas del modo estrategia; devuelve true si la tecla se ha consumido
+function strategyKey(ev) {
+  const S = state.strat, c = ev.code;
+  if (S.view === 'pilot') {
+    if ((c === 'Enter' || c === 'NumpadEnter') && !ev.repeat) { leavePilot(); return true; }
+    return false;
+  }
+  if (['Escape', 'KeyP', 'KeyT', 'KeyV'].includes(c)) return false;
+  if (ev.repeat) return true;
+  const battle = S.phase === 'battle';
+  const digit = /^(Digit|Numpad)([0-9])$/.exec(c);
+  if (c === 'Enter' || c === 'NumpadEnter') {
+    if (!battle) beginCombat();
+    else pilot(S.sel.find(e => e.alive) ?? myUnits()[0]);
+  } else if (c === 'Space') {
+    if (battle) { S.paused = !S.paused; sfx.beep(0.6, S.paused ? 500 : 900); msg(S.paused ? 'PAUSA TÁCTICA — DA ÓRDENES Y PULSA ESPACIO' : 'REANUDANDO', C.cyan, 1.5); }
+  } else if (digit && digit[2] === '0' || c === 'Backquote') {
+    S.sel = myUnits(); sfx.ui();
+  } else if (digit) {
+    const u = myUnits().find(e => e.sid === +digit[2]);
+    if (u) {
+      if (shiftHeld()) S.sel = S.sel.includes(u) ? S.sel.filter(e => e !== u) : [...S.sel, u];
+      else S.sel = [u];
+      if (state.time - S.key.t < 0.35 && S.key.c === c) centerOnSelection();     // doble pulsación: centrar
+      S.key = { t: state.time, c };
+      sfx.ui();
+    }
+  } else if (c === 'KeyH' && battle) orderHold(S.sel);
+  else if (c === 'KeyL' && battle) orderFree(S.sel);
+  else if (c === 'KeyC' || c === 'KeyF') centerOnSelection();
+  else if (c === 'Equal' || c === 'NumpadAdd') zoomAt(1 / 1.25, VW / 2, VH / 2);
+  else if (c === 'Minus' || c === 'NumpadSubtract') zoomAt(1.25, VW / 2, VH / 2);
+  return true;
+}
+
+// ---- dibujo del mapa
+function dashedCircle(x, y, r, col, dash = [4, 4], fill = null) {
+  g.beginPath(); g.arc(x, y, r, 0, Math.PI * 2);
+  if (fill) { g.fillStyle = fill; g.fill(); }
+  g.strokeStyle = col; g.setLineDash(dash); g.stroke(); g.setLineDash([]);
+}
+function armorRatio(e) { return Math.min(e.armor.CT / e.maxArmor.CT, e.armor.LEGS !== undefined ? e.armor.LEGS / e.maxArmor.LEGS : 1); }
+function hpBar(x, y, w, r) {
+  g.fillStyle = 'rgba(0,0,0,0.6)'; g.fillRect(x - w / 2, y, w, 3);
+  g.fillStyle = r > 0.5 ? C.main : r > 0.25 ? C.warn : C.bad; g.fillRect(x - w / 2, y, w * clamp(r, 0, 1), 3);
+}
+function drawUnitIcon(e, selected) {
+  const s = m2s(e.pos.x, e.pos.z);
+  const ally = e.team === 'A';
+  const col = ally ? C.ally : C.enemy;
+  // rumbo de las piernas
+  const f = fwd(e.heading, _v2);
+  g.strokeStyle = col; g.globalAlpha = 0.8;
+  g.beginPath(); g.moveTo(s.x, s.y); g.lineTo(s.x + f.x * 13, s.y + f.z * 13); g.stroke();
+  g.globalAlpha = 1;
+  g.lineWidth = selected ? 2 : 1.2;
+  g.fillStyle = ally ? 'rgba(10,30,70,0.55)' : 'rgba(70,10,0,0.55)';
+  g.beginPath();
+  if (ally) g.rect(s.x - 8, s.y - 6, 16, 12);                       // amigo: rectángulo
+  else { g.moveTo(s.x, s.y - 9); g.lineTo(s.x + 9, s.y); g.lineTo(s.x, s.y + 9); g.lineTo(s.x - 9, s.y); g.closePath(); }  // hostil: rombo
+  g.fill(); g.strokeStyle = col; g.stroke();
+  g.lineWidth = 1;
+  txt(g, clsOf(e), s.x, s.y + 3.5, { size: 9, align: 'center', color: C.white, glow: 2 });
+  hpBar(s.x, s.y + 10, 18, armorRatio(e));
+  if (ally) txt(g, String(e.sid ?? ''), s.x - 11, s.y - 7, { size: 9, align: 'right', color: col, glow: 2 });
+  if (selected) {
+    brackets(g, s.x - 13, s.y - 11, 26, 26, C.main, 5);
+    txt(g, e.name, s.x, s.y - 14, { size: 8, align: 'center', color: C.main, glow: 2 });
+    if (!e.isPlayer && e.ai?.status) txt(g, e.ai.status, s.x, s.y + 23, { size: 7, align: 'center', color: C.dim, glow: 0 });
+  }
+  if (e.shutdown > 0) txt(g, 'APAGADO', s.x, s.y - (selected ? 22 : 12), { size: 7, align: 'center', color: C.bad, glow: 2 });
+}
+function drawOrderLines(e, selected) {
+  const c = e.cmd;
+  if (!c) return;
+  const s = m2s(e.pos.x, e.pos.z);
+  g.globalAlpha = selected ? 0.9 : 0.35;
+  g.setLineDash([4, 4]);
+  if (c.type === 'move') {
+    g.strokeStyle = C.main;
+    g.beginPath(); g.moveTo(s.x, s.y);
+    for (const p of c.path) { const q = m2s(p.x, p.z); g.lineTo(q.x, q.y); }
+    g.stroke(); g.setLineDash([]);
+    for (const p of c.path) { const q = m2s(p.x, p.z); g.strokeRect(q.x - 2.5, q.y - 2.5, 5, 5); }
+  } else if (c.type === 'attack' && (hasIntel(c.target) || c.target.lastKnown)) {
+    const tp = hasIntel(c.target) ? c.target.pos : c.target.lastKnown;
+    const q = m2s(tp.x, tp.z);
+    g.strokeStyle = C.enemy;
+    g.beginPath(); g.moveTo(s.x, s.y); g.lineTo(q.x, q.y); g.stroke();
+  } else if (c.type === 'hold' && selected) {
+    const q = m2s(c.pos.x, c.pos.z);
+    g.setLineDash([]); g.strokeStyle = C.cyan;
+    g.strokeRect(q.x - 3.5, q.y - 3.5, 7, 7);
+  }
+  g.setLineDash([]);
+  g.globalAlpha = 1;
+}
+function drawObjectives() {
+  const b = state.battle;
+  for (const p of b.points) {
+    const s = m2s(p.pos.x, p.pos.z), r = mpx(BATTLE.radius);
+    const owner = b.mode === 'conquest' ? p.owner : p.prog > 0 ? b.attackers : null;
+    const col = p.contested && Math.sin(state.time * 8) > 0 ? C.warn : cssOwner(owner);
+    g.globalAlpha = 0.18; g.fillStyle = col; g.beginPath(); g.arc(s.x, s.y, r, 0, Math.PI * 2); g.fill(); g.globalAlpha = 1;
+    g.lineWidth = 1.5; dashedCircle(s.x, s.y, r, col, [6, 3]); g.lineWidth = 1;
+    const prog = b.mode === 'conquest' ? `${Math.round(Math.abs(p.prog))}%` : `${Math.floor(p.prog)}%`;
+    txt(g, p.name, s.x, s.y - 3, { size: 11, align: 'center', color: col, glow: 4 });
+    txt(g, prog, s.x, s.y + 10, { size: 8, align: 'center', color: C.white, glow: 2 });
+  }
+  if (b.mode === 'escort') {
+    g.strokeStyle = 'rgba(234,255,234,0.5)'; g.setLineDash([6, 5]);
+    g.beginPath();
+    b.route.forEach((p, i) => { const q = m2s(p.x, p.z); if (i) g.lineTo(q.x, q.y); else g.moveTo(q.x, q.y); });
+    g.stroke(); g.setLineDash([]);
+    const ex = m2s(b.extract.x, b.extract.z);
+    g.lineWidth = 1.5; dashedCircle(ex.x, ex.y, mpx(20), '#40ff80', [6, 3], 'rgba(64,255,128,0.12)'); g.lineWidth = 1;
+    txt(g, 'EXTRACCIÓN', ex.x, ex.y + 3, { size: 9, align: 'center', color: '#40ff80', glow: 3 });
+    for (const t of b.convoy) {
+      if (!t.alive && !t.arrived) continue;
+      const q = m2s(t.pos.x, t.pos.z);
+      g.fillStyle = t.arrived ? '#40ff80' : C.white; g.fillRect(q.x - 4, q.y - 3, 8, 6);
+      hpBar(q.x, q.y + 5, 12, t.armor.CT / t.maxArmor.CT);
+    }
+  }
+  // bases
+  for (const t of ['A', 'B']) {
+    const q = m2s(b.base[t].x, b.base[t].z);
+    txt(g, t === 'A' ? 'BASE PROPIA' : 'BASE ENEMIGA', q.x, q.y - 26, { size: 8, align: 'center', color: t === 'A' ? C.ally : C.enemy, glow: 0 });
+  }
+}
+function drawGrid() {
+  const step = state.strat.zoom > 160 ? 100 : 50;
+  const a = s2m(0, 0), c = s2m(VW, VH);
+  g.strokeStyle = 'rgba(134,255,156,0.07)';
+  g.beginPath();
+  for (let x = Math.ceil(a.x / step) * step; x <= c.x; x += step) { const q = m2s(x, 0); g.moveTo(q.x, 0); g.lineTo(q.x, VH); }
+  for (let z = Math.ceil(a.z / step) * step; z <= c.z; z += step) { const q = m2s(0, z); g.moveTo(0, q.y); g.lineTo(VW, q.y); }
+  g.stroke();
+  // borde del mapa jugable
+  const p0 = m2s(-BOUND, -BOUND), p1 = m2s(BOUND, BOUND);
+  g.strokeStyle = 'rgba(255,176,32,0.35)'; g.strokeRect(p0.x, p0.y, p1.x - p0.x, p1.y - p0.y);
+}
+function drawMinimap() {
+  const S = state.strat, b = state.battle;
+  const w = 104, h = 104, x = VW - w - 10, y = 74;
+  S.mini = { x, y, w, h };
+  frame(g, x, y, w, h, C.dim, 'MAPA');
+  const k = w / WORLD;
+  const at = (p) => [x + (p.x + WORLD / 2) * k, y + (p.z + WORLD / 2) * k];
+  for (const p of b.points) {
+    const [px, py] = at(p.pos);
+    g.strokeStyle = cssOwner(b.mode === 'conquest' ? p.owner : p.prog > 0 ? b.attackers : null);
+    g.beginPath(); g.arc(px, py, BATTLE.radius * k, 0, Math.PI * 2); g.stroke();
+  }
+  if (b.extract) { const [px, py] = at(b.extract); g.strokeStyle = '#40ff80'; g.strokeRect(px - 2, py - 2, 4, 4); }
+  for (const e of entities) {
+    if (!e.alive) continue;
+    if (e.team === 'B' && !hasIntel(e)) continue;
+    const [px, py] = at(e.pos);
+    g.fillStyle = e.kind === 'convoy' ? C.white : e.team === 'A' ? (S.sel.includes(e) ? C.main : C.ally) : C.enemy;
+    g.fillRect(px - 1.5, py - 1.5, 3, 3);
+  }
+  // rectángulo de la vista
+  const hw = halfW(), hh = S.zoom;
+  const [vx, vy] = at({ x: S.cam.x - hw, z: S.cam.z - hh });
+  g.strokeStyle = C.white; g.globalAlpha = 0.6;
+  g.strokeRect(Math.max(x, vx), Math.max(y, vy), Math.min(w, hw * 2 * k), Math.min(h, hh * 2 * k));
+  g.globalAlpha = 1;
+}
+function drawUnitCards() {
+  const S = state.strat, b = state.battle;
+  const n = b.size, gap = 5;
+  const w = Math.min(140, (VW - 16 - gap * (n - 1)) / n), h = 46, y0 = VH - h - 8;
+  const x0 = VW / 2 - (w * n + gap * (n - 1)) / 2;
+  S.cards = [];
+  for (let i = 0; i < n; i++) {
+    const sid = i + 1, x = x0 + i * (w + gap);
+    const e = entities.find(o => o.alive && o.team === 'A' && o.sid === sid);
+    const sel = e && S.sel.includes(e);
+    g.fillStyle = sel ? 'rgba(20,60,30,0.75)' : 'rgba(0,10,24,0.65)'; g.fillRect(x, y0, w, h);
+    g.strokeStyle = sel ? C.main : 'rgba(95,168,255,0.45)'; g.lineWidth = sel ? 1.5 : 1; g.strokeRect(x + 0.5, y0 + 0.5, w - 1, h - 1); g.lineWidth = 1;
+    S.cards.push({ x, y: y0, w, h, e });
+    if (!e) {
+      const r = b.respawns.find(r => r.team === 'A' && r.sid === sid);
+      txt(g, `${sid} LANZA-${sid}`, x + 5, y0 + 12, { size: 9, color: 'rgba(95,168,255,0.4)', glow: 0 });
+      txt(g, r ? `EYECTADO · ${Math.ceil(r.t)}s` : 'PERDIDO', x + 5, y0 + 30, { size: 9, color: C.bad, glow: 0 });
+      continue;
+    }
+    txt(g, `${sid} ${e.name}`, x + 5, y0 + 12, { size: 9, color: e.isPlayer ? C.cyan : C.ally, glow: 2 });
+    txt(g, chassisById(e.chId)?.name ?? '', x + w - 5, y0 + 12, { size: 7, align: 'right', color: C.dim, glow: 0 });
+    const r = armorRatio(e);
+    g.fillStyle = 'rgba(95,168,255,0.15)'; g.fillRect(x + 5, y0 + 17, w - 10, 4);
+    g.fillStyle = r > 0.5 ? C.main : r > 0.25 ? C.warn : C.bad; g.fillRect(x + 5, y0 + 17, (w - 10) * r, 4);
+    const hf = clamp(e.heat / 100, 0, 1);
+    g.fillStyle = 'rgba(255,176,32,0.15)'; g.fillRect(x + 5, y0 + 23, w - 10, 2);
+    g.fillStyle = hf > 0.7 ? C.bad : C.warn; g.fillRect(x + 5, y0 + 23, (w - 10) * hf, 2);
+    txt(g, cmdName(e), x + 5, y0 + 34, { size: 7, color: C.white, glow: 0 });
+    txt(g, e.isPlayer ? '' : (e.ai?.status ?? ''), x + 5, y0 + 43, { size: 7, color: C.dim, glow: 0 });
+  }
+}
+function drawStrategyMap() {
+  const S = state.strat, b = state.battle;
+  if (!b) return;
+  const deploy = S.phase === 'deploy';
+  drawGrid();
+  if (deploy) {
+    const base = b.base.A, q = m2s(base.x, base.z);
+    g.lineWidth = 1.5; dashedCircle(q.x, q.y, mpx(DEPLOY_R), C.cyan, [8, 5], 'rgba(95,224,255,0.07)'); g.lineWidth = 1;
+    txt(g, 'ZONA DE DESPLIEGUE', q.x, q.y - mpx(DEPLOY_R) - 6, { size: 10, align: 'center', color: C.cyan, glow: 4 });
+  }
+  drawObjectives();
+  const mine = myUnits();
+  // alcance visual y de armas de la selección
+  for (const e of S.sel) {
+    const s = m2s(e.pos.x, e.pos.z);
+    dashedCircle(s.x, s.y, mpx(visRange(e)), 'rgba(95,168,255,0.18)', [2, 6]);
+    const wr = Math.max(0, ...e.weapons.filter(w => e.armor[w.sec] > 0).map(w => w.def.range));
+    if (wr) dashedCircle(s.x, s.y, mpx(wr), 'rgba(255,90,64,0.25)', [3, 4]);
+  }
+  for (const e of mine) drawOrderLines(e, S.sel.includes(e));
+  // enemigos: detectados ahora o última posición conocida
+  for (const e of entities) {
+    if (!e.alive || e.team !== 'B' || e.kind !== 'mech') continue;
+    if (hasIntel(e)) { drawUnitIcon(e, false); continue; }
+    if (e.lastKnown && state.time - e.lastKnownT < GHOST_TIME) {
+      const q = m2s(e.lastKnown.x, e.lastKnown.z);
+      g.globalAlpha = 0.45 * (1 - (state.time - e.lastKnownT) / GHOST_TIME);
+      g.strokeStyle = C.enemy; g.setLineDash([2, 2]);
+      g.beginPath(); g.moveTo(q.x, q.y - 8); g.lineTo(q.x + 8, q.y); g.lineTo(q.x, q.y + 8); g.lineTo(q.x - 8, q.y); g.closePath(); g.stroke();
+      g.setLineDash([]);
+      txt(g, '?', q.x, q.y + 3.5, { size: 9, align: 'center', color: C.enemy, glow: 0 });
+      g.globalAlpha = 1;
+    }
+  }
+  for (const e of mine) drawUnitIcon(e, S.sel.includes(e));
+  // señales de órdenes
+  for (const p of S.pings) {
+    const q = m2s(p.x, p.z), k = 1 - p.t / 0.8;
+    g.globalAlpha = 1 - k; g.strokeStyle = p.col; g.lineWidth = 1.5;
+    g.beginPath(); g.arc(q.x, q.y, 4 + k * 16, 0, Math.PI * 2); g.stroke();
+    g.lineWidth = 1; g.globalAlpha = 1;
+  }
+  // arrastre: caja de selección o mech que se recoloca
+  const cur = cursorPx();
+  if (S.drag && Math.hypot(cur.x - S.drag.sx, cur.y - S.drag.sy) > 5) {
+    if (S.drag.unit) {
+      const ok = inZone(s2m(cur.x, cur.y));
+      g.strokeStyle = ok ? C.cyan : C.bad; g.setLineDash([3, 3]);
+      g.strokeRect(cur.x - 8, cur.y - 6, 16, 12); g.setLineDash([]);
+      txt(g, S.drag.unit.name, cur.x, cur.y - 10, { size: 8, align: 'center', color: ok ? C.cyan : C.bad, glow: 2 });
+    } else {
+      g.strokeStyle = C.main; g.fillStyle = 'rgba(134,255,156,0.08)';
+      const x = Math.min(cur.x, S.drag.sx), y = Math.min(cur.y, S.drag.sy), w = Math.abs(cur.x - S.drag.sx), h = Math.abs(cur.y - S.drag.sy);
+      g.fillRect(x, y, w, h); g.strokeRect(x + 0.5, y + 0.5, w, h);
+    }
+  }
+  // paneles
+  const lines = deploy ? [
+    ['FASE DE DESPLIEGUE', C.warn],
+    ['ARRASTRA UN MECH PARA COLOCARLO', C.main],
+    ['CLIC DER: COLOCAR LA SELECCIÓN', C.main],
+    ['CAJA / 1-6 / 0 SELECCIONAR', C.dim],
+    ['ENTER: COMENZAR EL COMBATE', C.white],
+  ] : [
+    [S.paused ? (Math.sin(state.time * 6) > 0 ? '❚❚ PAUSA TÁCTICA' : '') : 'MAPA TÁCTICO', S.paused ? C.warn : C.cyan],
+    ['CLIC / CAJA / 1-6 / 0 SELECCIONAR', C.dim],
+    ['CLIC DER: MOVER · SOBRE ENEMIGO: ATACAR', C.main],
+    ['MAYÚS+CLIC DER: AÑADIR PUNTO DE RUTA', C.dim],
+    ['H MANTENER · L LIBRE · C CENTRAR', C.main],
+    ['ENTER / DOBLE CLIC: PILOTAR', C.white],
+    ['ESPACIO: PAUSA TÁCTICA', C.white],
+  ];
+  const px = 8, py = 8, pw = 214, ph = 12 + lines.length * 12 + 14;
+  g.fillStyle = 'rgba(0,10,4,0.6)'; g.fillRect(px, py, pw, ph);
+  g.strokeStyle = C.dim; g.strokeRect(px + 0.5, py + 0.5, pw - 1, ph - 1);
+  lines.forEach(([t, col], i) => txt(g, t, px + 6, py + 14 + i * 12, { size: i ? 8 : 10, color: col, glow: i ? 0 : 3 }));
+  txt(g, 'WASD/FLECHAS · RUEDA/+- ZOOM · BOTÓN CENTRAL', px + 6, py + ph - 5, { size: 7, color: C.dim, glow: 0 });
+  drawMinimap();
+  drawUnitCards();
+  // cursor
+  const S2 = S.sel.length && !deploy ? unitAt(cur.x, cur.y, e => e.team === 'B' && hasIntel(e), 16) : null;
+  const col = S2 ? C.bad : deploy && S.sel.length && !inZone(s2m(cur.x, cur.y)) ? C.warn : C.white;
+  g.strokeStyle = col; g.lineWidth = 1.5;
+  if (S2) {
+    g.beginPath(); g.arc(cur.x, cur.y, 7, 0, Math.PI * 2);
+    g.moveTo(cur.x - 11, cur.y); g.lineTo(cur.x - 3, cur.y); g.moveTo(cur.x + 3, cur.y); g.lineTo(cur.x + 11, cur.y);
+    g.moveTo(cur.x, cur.y - 11); g.lineTo(cur.x, cur.y - 3); g.moveTo(cur.x, cur.y + 3); g.lineTo(cur.x, cur.y + 11);
+    g.stroke();
+    txt(g, `ATACAR ${S2.name}`, cur.x + 12, cur.y - 8, { size: 8, color: C.bad, glow: 2 });
+  } else {
+    g.beginPath(); g.moveTo(cur.x, cur.y); g.lineTo(cur.x + 10, cur.y + 4); g.lineTo(cur.x + 4, cur.y + 10); g.closePath(); g.stroke();
+  }
+  g.lineWidth = 1;
+}
+
+// panel de la compañía mientras pilotas una unidad
+function drawPilotPanel() {
+  const units = entities.filter(e => e.alive && e.team === 'A' && e.kind === 'mech' && !e.isPlayer).sort((a, c) => a.sid - c.sid);
+  const w = 176, x = VW - w - 8, y = 140, h = 36 + units.length * 12 + 4;
+  g.fillStyle = 'rgba(0,8,20,0.6)'; g.fillRect(x, y, w, h);
+  g.strokeStyle = 'rgba(95,168,255,0.45)'; g.strokeRect(x + 0.5, y + 0.5, w - 1, h - 1);
+  txt(g, `COMPAÑÍA · PILOTAS ${player.name}`, x + 6, y + 11, { size: 9, color: C.ally, glow: 2 });
+  txt(g, 'ENTER: VOLVER AL MAPA TÁCTICO', x + 6, y + 23, { size: 8, color: C.white, glow: 2 });
+  units.forEach((e, i) => {
+    const yy = y + 36 + i * 12, r = armorRatio(e);
+    txt(g, `${e.sid} ${e.name}`, x + 6, yy, { size: 8, color: C.ally, glow: 0 });
+    g.fillStyle = 'rgba(95,168,255,0.15)'; g.fillRect(x + 66, yy - 6, 34, 4);
+    g.fillStyle = r > 0.5 ? C.main : r > 0.25 ? C.warn : C.bad; g.fillRect(x + 66, yy - 6, 34 * r, 4);
+    txt(g, e.ai?.status ?? cmdName(e), x + w - 6, yy, { size: 7, align: 'right', color: C.dim, glow: 0 });
+  });
 }
 
 // ---------------------------------------------------------------- entrenamiento
@@ -1954,9 +2655,9 @@ function drawLessons() {
 }
 
 function menuStart(i) {
-  enterHangar('top', i === 0 ? 'training' : 'battle');
+  enterHangar('top', ['training', 'battle', 'strategy'][i]);
 }
-const gameKind = () => (state.training ? 'training' : 'battle');
+const gameKind = () => (state.training ? 'training' : state.strategy ? 'strategy' : 'battle');
 
 // ---------------------------------------------------------------- visión térmica
 // Cada objeto con userData.heat (0..1) se dibuja con un material gris según su
@@ -2039,7 +2740,8 @@ function refreshHangarModel() {
 function enterHangar(mode, kind = 'battle') {
   initAudio();
   state.training = kind === 'training';
-  state.battleMode = kind === 'battle';
+  state.battleMode = kind === 'battle' || kind === 'strategy';
+  state.strategy = kind === 'strategy';
   state.screen = 'hangar';
   state.msgs = [];
   hangar.row = 0;
@@ -2108,8 +2810,8 @@ function drawHangar() {
   hangarRects = [];
   const sel = (r) => hangar.row === r;
 
-  txt(g, `HANGAR · ${state.training ? 'ENTRENAMIENTO' : 'BATALLA 5 VS 5'}`, VW / 2, 24, { size: 15, align: 'center' });
-  txt(g, 'CONFIGURACIÓN DEL MECH', VW / 2, 38, { size: 9, align: 'center', color: C.dim, glow: 0 });
+  txt(g, `HANGAR · ${state.training ? 'ENTRENAMIENTO' : state.strategy ? 'ESTRATEGIA 6 VS 6' : 'BATALLA 5 VS 5'}`, VW / 2, 24, { size: 15, align: 'center' });
+  txt(g, state.strategy ? 'CONFIGURACIÓN DE LANZA-1 (TU MECH DE MANDO)' : 'CONFIGURACIÓN DEL MECH', VW / 2, 38, { size: 9, align: 'center', color: C.dim, glow: 0 });
 
   // ---- panel izquierdo: chasis
   const PW = 236, lx = 12, ly = 52;
@@ -2199,7 +2901,7 @@ function drawHangar() {
     }[hangar.objective];
     txt(g, D[0], rx + 10, dy + 8, { size: 9, color: C.white, glow: 1 });
     txt(g, D[1], rx + 10, dy + 24, { size: 8, color: C.cyan, glow: 0 });
-    txt(g, '5 VS 5 · REFUERZOS LIMITADOS · EYECCIÓN', rx + 10, dy + 38, { size: 8, color: C.dim, glow: 0 });
+    txt(g, state.strategy ? '6 VS 6 · DESPLIEGUE · ÓRDENES POR UNIDAD' : '5 VS 5 · REFUERZOS LIMITADOS · EYECCIÓN', rx + 10, dy + 38, { size: 8, color: C.dim, glow: 0 });
   } else if (hangar.row === ROW('time')) {
     txt(g, TIMES[hangar.time].name, rx + 10, dy + 8, { size: 10, color: C.white, glow: 1 });
     if (hangar.time === 'night') {
@@ -2266,10 +2968,15 @@ function frameLoop(now) {
   last = now;
   state.time += dt;
 
-  if (state.screen === 'play') {
-    updateVisibility(dt);
-    if (player.alive) updatePlayer(dt);
-    for (const e of entities) if (e.alive && e.ai) updateAI(e, dt);
+  // estrategia: la simulación se detiene durante el despliegue y la pausa táctica
+  const S = state.strategy ? state.strat : null;
+  const simOn = !S || (S.phase === 'battle' && !(S.paused && S.view === 'map'));
+  const piloting = !S || S.view === 'pilot';
+  if (S && state.screen === 'play') updateStrategy(dt, simOn);
+  if (state.screen === 'play' && simOn) {
+    if (piloting) updateVisibility(dt);
+    if (piloting && player.alive) updatePlayer(dt);
+    for (const e of entities) if (e.alive && e.ai && !e.isPlayer) updateAI(e, dt);
     for (let i = entities.length - 1; i >= 0; i--) {
       const e = entities[i];
       if (e.alive) moveEntity(e, dt);
@@ -2279,20 +2986,26 @@ function frameLoop(now) {
     // dianas (entrenamiento) u objetivo de la batalla
     if (state.training) updateTraining(dt);
     else if (state.battleMode) updateBattle(dt);
-    if (player.heat > 80 && Math.floor(state.time * 3) !== Math.floor((state.time - dt) * 3)) sfx.beep(0.6, 1200);
+    if (S) updateIntel(dt);
+    if (piloting && player.heat > 80 && Math.floor(state.time * 3) !== Math.floor((state.time - dt) * 3)) sfx.beep(0.6, 1200);
   } else if (state.screen === 'dead' || state.screen === 'result') {
     for (let i = entities.length - 1; i >= 0; i--) { const e = entities[i]; if (!e.alive) updateDead(e, dt); else if (e.ai) { e.throttle = 0; moveEntity(e, dt); } }
     updateProjectiles(dt);
   }
-  if (state.screen !== 'pause') { updateEffects(dt); updatePods(dt); }
+  const frozen = state.screen === 'pause' || (state.screen === 'play' && !simOn);
+  if (!frozen) { updateEffects(dt); updatePods(dt); }
   for (const m of state.msgs) if (m.dur < 99) m.t -= dt;
   for (let i = state.hitDirs.length - 1; i >= 0; i--) { state.hitDirs[i].t -= dt; if (state.hitDirs[i].t <= 0) state.hitDirs.splice(i, 1); }
 
   updateCamera(dt);
   camera.updateMatrixWorld();
   const topView = state.screen !== 'menu' && state.screen !== 'hangar';
-  world.setView(topView ? state.zoom : 0);
-  world.update(topView ? camLook : (player ? player.pos : V()), camera, state.screen === 'pause' ? 0 : dt, state.time);
+  const onMap = mapView();
+  const view = onMap ? mapCam : camera;
+  world.setView(onMap ? MAP_CAM_H : topView ? state.zoom : 0);
+  world.update(onMap ? _v2.set(S.cam.x, 0, S.cam.z) : topView ? camLook : (player ? player.pos : V()), view, frozen ? 0 : dt, state.time);
+  // niebla de guerra: en el mapa sólo se ven los enemigos que detecta la compañía
+  if (S) for (const e of entities) if (e.team === 'B') e.model.root.visible = !onMap || !e.alive || hasIntel(e);
 
 
   drawHud();
@@ -2306,7 +3019,7 @@ function frameLoop(now) {
   u.uFlash.value = state.flash;
   u.uPalette.value = state.palette;
   u.uThermal.value = state.thermal && state.screen !== 'menu' && state.screen !== 'hangar' ? 1 : 0;
-  u.uStatic.value = player && player.shutdown > 0 && state.screen === 'play' ? 0.25 : (state.screen === 'dead' ? 0.12 : 0);
+  u.uStatic.value = player && piloting && player.shutdown > 0 && state.screen === 'play' ? 0.25 : (state.screen === 'dead' ? 0.12 : 0);
 
   renderer.setRenderTarget(rt);
   if (state.screen === 'hangar') {
@@ -2315,7 +3028,7 @@ function frameLoop(now) {
   } else {
     if (state.headlight && player) {
       const hl = state.headlight;
-      hl.visible = player.alive;
+      hl.visible = player.alive && !onMap;
       player.model.cockpit.getWorldPosition(hl.position);
       const y = player.heading + player.torsoYaw, pt = player.pitch;
       // por delante y por debajo de la cabina para no iluminar el interior
@@ -2324,7 +3037,7 @@ function frameLoop(now) {
     }
     const thermal = state.thermal && state.screen !== 'menu';
     if (thermal) beginThermal();
-    renderer.render(scene, camera);
+    renderer.render(scene, view);
     if (thermal) endThermal();
   }
   crt.render();
@@ -2349,17 +3062,20 @@ window.addEventListener('keydown', (e) => {
   if (state.screen === 'menu') {
     if (e.code === 'Digit1' || e.code === 'Numpad1') menuStart(0);
     if (e.code === 'Digit2' || e.code === 'Numpad2') menuStart(1);
-    if (['ArrowUp', 'KeyW', 'ArrowDown', 'KeyS'].includes(e.code)) { state.menuSel = 1 - state.menuSel; sfx.ui(); }
+    if (e.code === 'Digit3' || e.code === 'Numpad3') menuStart(2);
+    if (['ArrowUp', 'KeyW'].includes(e.code)) { state.menuSel = (state.menuSel + 2) % 3; sfx.ui(); }
+    if (['ArrowDown', 'KeyS'].includes(e.code)) { state.menuSel = (state.menuSel + 1) % 3; sfx.ui(); }
     if (e.code === 'Enter' || e.code === 'Space') menuStart(state.menuSel);
   } else if (state.screen === 'hangar') {
     if (!e.repeat || e.code.startsWith('Arrow')) hangarKey(e.code);
   } else if (state.screen === 'play') {
+    if (state.strategy && state.strat && strategyKey(e)) return;
     if ((e.code === 'KeyQ' || e.code === 'Tab') && !e.repeat) cycleTarget(1);
     // con seguimiento automático, ←/→ eligen el blanco anterior / siguiente
     if (state.track && !e.repeat && e.code === 'ArrowRight') cycleTarget(1);
     if (state.track && !e.repeat && e.code === 'ArrowLeft') cycleTarget(-1);
     if (e.code === 'KeyV' && !e.repeat) toggleThermal();
-    if (state.battleMode && !e.repeat && ORDER_KEYS[e.code]) issueOrder(ORDER_KEYS[e.code]);
+    if (state.battleMode && !state.strategy && !e.repeat && ORDER_KEYS[e.code]) issueOrder(ORDER_KEYS[e.code]);
     if (state.training && !e.repeat) {
       if (e.code === 'KeyO') { state.trainArmed = !state.trainArmed; sfx.beep(0.7, state.trainArmed ? 400 : 900); msg(state.trainArmed ? 'BLANCOS ARMADOS: DISPARAN' : 'BLANCOS DESARMADOS', state.trainArmed ? C.bad : C.main, 2); }
       if (e.code === 'KeyI') state.showLessons = !state.showLessons;
@@ -2400,6 +3116,7 @@ cv.addEventListener('mousemove', (e) => {
   mouse.y = e.clientY / window.innerHeight;
   mouse.ndc.set(mouse.x * 2 - 1, -(mouse.y * 2 - 1));
   if (Math.abs(e.movementX) + Math.abs(e.movementY) > 2 && !state.track) state.input = 'mouse';
+  if (state.screen === 'play' && mapView() && state.strat.miniDrag) miniMove(mouse.x * VW, mouse.y * VH);
   if (state.screen === 'menu') menuRects.forEach((r, i) => {
     const x = mouse.x * VW, y = mouse.y * VH;
     if (x > r.x && x < r.x + r.w && y > r.y && y < r.y + r.h) state.menuSel = i;
@@ -2414,9 +3131,16 @@ cv.addEventListener('mousedown', (e) => {
   }
   if (state.screen === 'hangar') { hangarClick(mouse.x * VW, mouse.y * VH); return; }
   if (state.screen === 'pause') { resume(); return; }
+  if (state.screen === 'play' && mapView()) { e.preventDefault(); stratMouseDown(e.button); return; }
   mouse.b[e.button] = true;
 });
-window.addEventListener('mouseup', (e) => { mouse.b[e.button] = false; });
+window.addEventListener('mouseup', (e) => {
+  mouse.b[e.button] = false;
+  if (state.screen === 'play' && mapView()) stratMouseUp(e.button);
+});
+cv.addEventListener('wheel', (e) => {
+  if (state.screen === 'play' && mapView()) { e.preventDefault(); stratWheel(e.deltaY); }
+}, { passive: false });
 cv.addEventListener('contextmenu', (e) => e.preventDefault());
 
 setupMenuScene();
